@@ -1,0 +1,3039 @@
+# -*- coding: utf-8 -*-
+"""
+Code created by Dr. Michael J. Carrillo
+if used for spectral analysis, please reference the github code and the paper 2-iodoethanol paper.
+this code only fits asymmetric top molecules.
+ill expand to linear and symm. later by correcting the labeling for linear and sym.
+okay baiiiii
+=========================================================================================================
+     .----------------.  .----------------.  .----------------.  .-----------------. .-----------------.
+    | .--------------. || .--------------. || .--------------. || .--------------. || .--------------. |                                               
+    | |    _______   | || |   ______     | || |     _____    | || | ____  _____  | || | ____  _____  | |
+    | |   /  ___  |  | || |  |_   __ \   | || |    |_   _|   | || ||_   \|_   _| | || ||_   \|_   _| | |
+    | |  |  (__ \_|  | || |    | |__) |  | || |      | |     | || |  |   \ | |   | || |  |   \ | |   | |
+    | |   '.___`-.   | || |    |  ___/   | || |      | |     | || |  | |\ \| |   | || |  | |\ \| |   | |
+    | |  |`\____) |  | || |   _| |_      | || |     _| |_    | || | _| |_\   |_  | || | _| |_\   |_  | |
+    | |  |_______.'  | || |  |_____|     | || |    |_____|   | || ||_____|\____| | || ||_____|\____| | |
+    | |              | || |              | || |              | || |              | || |              | |
+    | '--------------' || '--------------' || '--------------' || '--------------' || '--------------' |
+     '----------------'  '----------------'  '----------------'  '----------------'  '----------------'
+=========================================================================================================  
+SPINN — Spectral Processing w/ Intelligent Neural Network
+Unified asymmetric-rotor fitter for closed-shell and radical species.
+Handles 1, 2, or 3 nuclear spins with full hyperfine resolution.
+SR mode treats open-shell radicals with exact angular-momentum coupling.
+SRR/3SPIN modes support quartic, sextic, and octic centrifugal distortion
+in both Watson A- and S-reductions, Ir and IIIr representations.
+_____________|_________|_|_|________|______________
+======================================================/
+Closed-shell species (tested)
+/==================================/
+2-iodoethanol-fitted Dr.Carrillo (published in dissertation)
+2-iodoacetonitrile-fitted) Dr. Carrillo (published in dissertation))
+butylamine- Zoe Deems (paper in prep)
+cyclobutanol W. Lin (published)
+2-Nitrobenzaldehyde- Sean Collins (paper in prep)
+Cyclobutenone Dr. Carrillo (published)
+/=================================/
+
+/=================================/
+Open-Shell species (tested)
+=================================
+ClCOOO-Y.ENDO/1spin (published)
+HCCSO-Y.ENDO/1 spin (published)
+TRANS-CH2CHCO Radical- Y. Endo (published)
+
+
+10-29-26 *tested on radicals works. but messed up the ich2cn setting* need to fix def need to fix that!!!
+=========================================================================================================
+"""
+import math
+import sys
+import datetime
+import numpy as np
+import functools
+from functools import lru_cache
+from dataclasses import dataclass
+from typing import List, Optional
+import pandas as pd
+# ===================================================================
+# 1. Math Library (Racah Algebra)
+# ===================================================================
+_fact_cache = {0: 1, 1: 1}
+def fact(n):
+    n_int = int(round(n))
+    if n_int < 0: return 0
+    if n_int in _fact_cache: return _fact_cache[n_int]
+    res = math.factorial(n_int)
+    _fact_cache[n_int] = res
+    return res
+
+def delta(a, b, c):
+    den = fact(a + b + c + 1)
+    if den == 0: return 0.0
+    val = fact(a + b - c) * fact(a - b + c) * fact(-a + b + c) / den
+    return math.sqrt(max(0.0, val))
+
+@functools.lru_cache(maxsize=None)
+def wigner6j(j1, j2, j3, J1, J2, J3):
+    if (j1 + j2 < j3) or (abs(j1 - j2) > j3): return 0.0
+    if (j1 + J2 < J3) or (abs(j1 - J2) > J3): return 0.0
+    if (J1 + j2 < J3) or (abs(J1 - j2) > J3): return 0.0
+    if (J1 + J2 < j3) or (abs(J1 - J2) > j3): return 0.0
+    tmin = int(round(max(j1 + j2 + j3, j1 + J2 + J3, J1 + j2 + J3, J1 + J2 + j3)))
+    tmax = int(round(min(j1 + j2 + J1 + J2, j2 + j3 + J2 + J3, j3 + j1 + J3 + J1)))
+    s = 0.0
+    for t in range(tmin, tmax + 1):
+        den = fact(t - (j1 + j2 + j3)) * fact(t - (j1 + J2 + J3)) * fact(t - (J1 + j2 + J3)) * fact(t - (J1 + J2 + j3)) * \
+            fact(j1 + j2 + J1 + J2 - t) * fact(j2 + j3 + J2 + J3 - t) * fact(j3 + j1 + J3 + J1 - t)
+        if den > 0:
+            num = fact(t + 1) * ((-1)**t)
+            s += num / den
+    return s * delta(j1, j2, j3) * delta(j1, J2, J3) * delta(J1, j2, J3) * delta(J1, J2, j3)
+
+@functools.lru_cache(maxsize=None)
+def wigner3j(j1, j2, j3, m1, m2, m3):
+    if abs(m1 + m2 + m3) > 1e-9: return 0.0
+    if j3 < abs(j1 - j2) or j3 > j1 + j2: return 0.0
+    if abs(m1) > j1 or abs(m2) > j2 or abs(m3) > j3: return 0.0
+    tmin = int(round(max(0, j2 - j3 - m1, j1 - j3 + m2)))
+    tmax = int(round(min(j1 + j2 - j3, j1 - m1, j2 + m2)))
+    s = 0.0
+    for k in range(tmin, tmax + 1):
+        den = fact(k) * fact(j1 + j2 - j3 - k) * fact(j1 - m1 - k) * \
+            fact(j2 + m2 - k) * fact(j3 - j2 + m1 + k) * fact(j3 - j1 - m2 + k)
+        if den > 0:
+            s += ((-1)**k) / den
+    prefactor_den = fact(j1 + j2 + j3 + 1)
+    if prefactor_den == 0: return 0.0
+    prefactor_val = fact(j1 + j2 - j3) * fact(j1 - j2 + j3) * fact(-j1 + j2 + j3) / prefactor_den * \
+        fact(j1 + m1) * fact(j1 - m1) * fact(j2 + m2) * fact(j2 - m2) * fact(j3 + m3) * fact(j3 - m3)
+    prefactor = math.sqrt(max(0.0, prefactor_val))
+    res = s * prefactor
+    if int(round(j1 - j2 - m3)) % 2 != 0:
+        res = -res
+    return res
+
+@functools.lru_cache(maxsize=None)
+def wigner9j(j1, j2, j3, j4, j5, j6, j7, j8, j9) -> float:
+    def check_tri(a, b, c): return (abs(a - b) <= c <= a + b)
+    if not (check_tri(j1, j2, j3) and check_tri(j4, j5, j6) and check_tri(j7, j8, j9) and
+            check_tri(j1, j4, j7) and check_tri(j2, j5, j8) and check_tri(j3, j6, j9)): return 0.0
+    k_min = max(abs(j1 - j9), abs(j2 - j6), abs(j4 - j8))
+    k_max = min(j1 + j9, j2 + j6, j4 + j8)
+    total = 0.0
+    for k in range(int(k_min), int(k_max) + 1):
+        w1, w2, w3 = wigner6j(j1, j4, j7, j8, j9, k), wigner6j(j2, j5, j8, j4, k, j6), wigner6j(j3, j6, j9, k, j1, j2)
+        if w1 != 0.0 and w2 != 0.0 and w3 != 0.0:
+            total += ((-1)**(2 * k)) * (2 * k + 1) * w1 * w2 * w3
+    return total
+
+# ===================================================================
+#  Wigner 
+# ===================================================================
+_LOG_FACTORIALS = np.array([math.log(math.factorial(i)) if i > 0 else 0.0 for i in range(200)])
+
+def _delta_log(a, c, b):
+    return (_LOG_FACTORIALS[int(a + b - c)] + _LOG_FACTORIALS[int(a - b + c)] +
+            _LOG_FACTORIALS[int(b + c - a)] - _LOG_FACTORIALS[int(a + b + c) + 1])
+
+def parse_numeric(tok):
+    """Float() with Unicode minus/dash normalization."""
+    return float(str(tok).replace('\u2013', '-').replace('\u2014', '-')
+                 .replace('\u2212', '-').replace('\u2213', '-').replace('\u00b1', '+'))
+
+@lru_cache(maxsize=None)
+def parity_sign(i):
+    """Returns +1 or -1 based on parity of integer i."""
+    return 1.0 if int(round(i)) % 2 == 0 else -1.0
+
+@lru_cache(maxsize=None)
+def wigner_6j_fast(A, B, C, D, E, F):
+    if not (C >= abs(A - B) and C <= A + B): return 0.0
+    if not (F >= abs(A - E) and F <= A + E): return 0.0
+    if not (F >= abs(D - B) and F <= D + B): return 0.0
+    if not (C >= abs(D - E) and C <= D + E): return 0.0
+    IABC, IAEF, IDBF, IDEC = int(A + B + C), int(A + E + F), int(D + B + F), int(D + E + C)
+    IABDE, IBCEF, ICAFD = int(A + B + D + E), int(B + C + E + F), int(C + A + F + D)
+    MIN_v = max(IABC, IAEF, IDBF, IDEC)
+    MAX_v = min(IABDE, IBCEF, ICAFD)
+    if MAX_v < MIN_v: return 0.0
+    FL = 0.5 * (_delta_log(A, B, C) + _delta_log(A, E, F) + _delta_log(D, B, F) + _delta_log(D, E, C))
+    ans = 0.0
+    for I in range(MIN_v, MAX_v + 1):
+        P = math.exp(FL + _LOG_FACTORIALS[I + 1] - _LOG_FACTORIALS[I - IABC] - _LOG_FACTORIALS[I - IAEF] -
+                     _LOG_FACTORIALS[I - IDBF] - _LOG_FACTORIALS[I - IDEC] -
+                     _LOG_FACTORIALS[IABDE - I] - _LOG_FACTORIALS[IBCEF - I] - _LOG_FACTORIALS[ICAFD - I])
+        if I % 2 != 0: P = -P
+        ans += P
+    return ans
+
+@lru_cache(maxsize=None)
+def wigner_3j_fast(J1, J2, J3, M1, M2, M3):
+    if J3 < abs(J1 - J2) or J3 > J1 + J2: return 0.0
+    if M1 + M2 + M3 != 0: return 0.0
+    L1, L2, L3 = int(J1 + M1), int(J1 - M1), int(J2 + M2)
+    N1, N2, N3, N4 = int(J1 + J2 - J3), int(J2 - J3 - M1), int(J1 + M2 - J3), int(J1 - J2 - M3)
+    MAX_v = min(N1, L2, L3)
+    MIN_v = max(N2, N3, 0)
+    if MAX_v < MIN_v: return 0.0
+    FL = 0.5 * (_LOG_FACTORIALS[N1] + _LOG_FACTORIALS[int(J1 - J2 + J3)] + _LOG_FACTORIALS[int(J2 - J1 + J3)] - _LOG_FACTORIALS[int(J1 + J2 + J3) + 1]
+                + _LOG_FACTORIALS[L1] + _LOG_FACTORIALS[L2] + _LOG_FACTORIALS[L3] + _LOG_FACTORIALS[int(J2 - M2)] + _LOG_FACTORIALS[int(J3 + M3)] + _LOG_FACTORIALS[int(J3 - M3)])
+    ans = 0.0
+    for I in range(MIN_v, MAX_v + 1):
+        P = math.exp(FL - _LOG_FACTORIALS[N1 - I] - _LOG_FACTORIALS[L2 - I] - _LOG_FACTORIALS[L3 - I] -
+                     _LOG_FACTORIALS[I - N2] - _LOG_FACTORIALS[I - N3] - _LOG_FACTORIALS[I])
+        if (I + N4) % 2 != 0: P = -P
+        ans += P
+    return -ans if L1 % 2 != 0 else ans
+
+@lru_cache(maxsize=None)
+def wigner_9j_fast(A1, A2, A3, B1, B2, B3, C1, C2, C3):
+    MIN_v = int(2.0 * max(abs(A1 - C3), abs(A2 - B3), abs(B1 - C2)))
+    MAX_v = int(2.0 * min(A1 + C3, A2 + B3, B1 + C2))
+    ans = 0.0
+    for I in range(MIN_v, MAX_v + 1, 2):
+        FI = I * 0.5
+        P = (2.0 * FI + 1.0) * wigner_6j_fast(A1, B1, C1, C2, C3, FI) * wigner_6j_fast(A2, B2, C2, B1, FI, B3) * wigner_6j_fast(A3, B3, C3, FI, A1, A2)
+        if I % 2 != 0: P = -P
+        ans += P
+    return ans
+
+_TRANSITION_TABLE_CACHE = None
+def get_transition_table():
+    global _TRANSITION_TABLE_CACHE
+    if _TRANSITION_TABLE_CACHE is None:
+        T = np.zeros((16, 16, 5, 5))
+        for NU in range(16):
+            for KU in range(16):
+                for JDN in range(-2, 3):
+                    for IQ in range(-2, 3):
+                        T[NU, KU, JDN + 2, IQ + 2] = wigner_3j_fast(NU - JDN, 2, NU, -KU - IQ, IQ, KU)
+        _TRANSITION_TABLE_CACHE = T
+    return _TRANSITION_TABLE_CACHE
+
+# ===================================================================
+# for sr mode
+# ===================================================================
+class SR_STATE:
+    P = np.zeros(61)
+    PAR = np.zeros(61)
+    NIND = np.zeros(61, dtype=int)
+    NFVAR = 0
+    DI1 = 0.0
+    DI2 = 0.0
+    DI3 = 0.0
+    MXBLK = 0
+    SYM_MODE = False
+    FTH = 0.01
+    FDIF = 2.0
+    DUMP = 1.0
+    NCY = 0
+    IOLVL = 0
+    IFAVE = 0
+    SPAR = ['DUMMY', 'A   ', 'B   ', 'C   ', 'DLN ', 'DLNK', 'DLK ', 'DSN ', 'DSK ', 'HLN ', 'HLNK',
+            'HLKN', 'HLK ', 'HSN ', 'HSNK', 'HSK ', 'EAA ', 'EBB ', 'ECC ', 'EAB ', 'SLN ',
+            'SLNK', 'SLKN', 'SLK ', 'SSN ', 'SSK ', 'AC1 ', 'AA1 ', 'BB1 ', 'AB1 ', 'CAA1',
+            'CBB1', 'CCC1', 'XAA1', 'XBB1', 'XAB1', 'AC2 ', 'AA2 ', 'BB2 ', 'AB2 ', 'CAA2',
+            'CBB2', 'CCC2', 'XAA2', 'XBB2', 'XAB2', 'AC3 ', 'AA3 ', 'BB3 ', 'AB3 ', 'CAA3',
+            'CBB3', 'CCC3', 'XAA3', 'XBB3', 'XAB3', 'BAVE', 'BDIF', '    ', '    ', '    ']
+    H = np.zeros((501, 501))
+
+# ===================================================================
+# radical time baby, just some parameters
+# ===================================================================
+_SR_NAME_TO_INDEX = {
+    'A': 1, 'B': 2, 'C': 3,
+    'DLN': 4, 'DJ': 4, 'DSN': 4, 'DLNK': 5, 'DJK': 5, 'DSNK': 5, 'DLK': 6, 'DK': 6, 'DSK': 6,
+    'DSN_OFF': 7, 'DSJ': 7, 'D1': 7, 'DSK_OFF': 8, 'DS2': 8, 'D2': 8,
+    'HLN': 9, 'HLNK': 10, 'HLKN': 11, 'HLK': 12, 'HSN': 13, 'HSNK': 14, 'HSK': 15,
+    'EAA': 16, 'EBB': 17, 'ECC': 18, 'EAB': 19,
+    'SLN': 20, 'SLNK': 21, 'SLKN': 22, 'SLK': 23, 'SSN': 24, 'SSK': 25,
+    'AC1': 26, 'AF': 26, 'AF1': 26, 'FCNT': 26, 'FCNT1': 26,
+    'AA1': 27, 'TAA': 27, 'TAA1': 27, 'BB1': 28, 'TBB': 28, 'TBB1': 28, 'AB1': 29, 'TAB': 29, 'TAB1': 29,
+    'CAA1': 30, 'CAA': 30, 'CBB1': 31, 'CBB': 31, 'CCC1': 32, 'CCC': 32,
+    'XAA1': 33, 'XAA': 33, 'XBB1': 34, 'XBB': 34, 'XAB1': 35, 'XAB': 35,
+    'AC2': 36, 'AF2': 36, 'FCNT2': 36, 'AA2': 37, 'TAA2': 37, 'BB2': 38, 'TBB2': 38, 'AB2': 39, 'TAB2': 39,
+    'CAA2': 40, 'CBB2': 41, 'CCC2': 42, 'XAA2': 43, 'XBB2': 44, 'XAB2': 45,
+    'AC3': 46, 'AF3': 46, 'FCNT3': 46, 'AA3': 47, 'TAA3': 47, 'BB3': 48, 'TBB3': 48, 'AB3': 49, 'TAB3': 49,
+    'CAA3': 50, 'CBB3': 51, 'CCC3': 52, 'XAA3': 53, 'XBB3': 54, 'XAB3': 55,
+}
+
+@lru_cache(maxsize=None)
+def build_coupling_table(di1, di2, di3):
+    XN = np.zeros(61)
+    XJ = np.zeros(61)
+    XF = np.zeros(61)
+    XG = np.zeros(61)
+    ID = 1
+    for III3 in range(-int(di3 * 2.0), int(di3 * 2.0) + 1, 2):
+        I3 = III3 / 2.0
+        for III2 in range(-int(di2 * 2.0), int(di2 * 2.0) + 1, 2):
+            I2 = III2 / 2.0
+            for III1 in range(-int(di1 * 2.0), int(di1 * 2.0) + 1, 2):
+                I1 = III1 / 2.0
+                for IS in (-1, 1):
+                    S = IS / 2.0
+                    XG[ID] = I3
+                    XF[ID] = XG[ID] + I2
+                    XJ[ID] = XF[ID] + I1
+                    XN[ID] = XJ[ID] + S
+                    ID += 1
+    return XN, XJ, XF, XG
+
+def resolve_sr_basis(R, NBLK, ISS):
+    XN, XJ, XF, XG = build_coupling_table(SR_STATE.DI1, SR_STATE.DI2, SR_STATE.DI3)
+    N = R + XN[NBLK]
+    J = R + XJ[NBLK]
+    F = R + XF[NBLK]
+    G = R + XG[NBLK]
+    if N < 0 or J < 0 or F < 0 or G < 0: return None
+    if ISS == 1 and N == 0: return None
+    return N, J, F, G
+
+# ===================================================================
+# radical time baby
+# ===================================================================
+def build_sr_hamiltonian(R, ISS, ISW):
+    P = SR_STATE.P
+    A, B, C = P[1], P[2], P[3]
+    DLJ, DLJK, DLK = P[4], P[5], P[6]
+    DSJ, DSK = P[7], P[8]
+    HLJ, HLJK, HLKJ, HLK = P[9], P[10], P[11], P[12]
+    HSJ, HSJK, HSK = P[13], P[14], P[15]
+    EAA, EBB, ECC, EAB = P[16], P[17], P[18], P[19]
+    SLN, SLNK, SLKN, SLK = P[20], P[21], P[22], P[23]
+    SSN, SSK = P[24], P[25]
+    FCNT1, FCNT2, FCNT3 = P[26], P[36], P[46]
+    TAA1, TBB1, TAB1 = P[27], P[28], P[29]
+    CAA1, CBB1, CCC1 = P[30], P[31], P[32]
+    XAA1, XBB1, XAB1 = P[33], P[34], P[35]
+    TAA2, TBB2, TAB2 = P[37], P[38], P[39]
+    CAA2, CBB2, CCC2 = P[40], P[41], P[42]
+    XAA2, XBB2, XAB2 = P[43], P[44], P[45]
+    TAA3, TBB3, TAB3 = P[47], P[48], P[49]
+    CAA3, CBB3, CCC3 = P[50], P[51], P[52]
+    XAA3, XBB3, XAB3 = P[53], P[54], P[55]
+    TRANS_TBL = get_transition_table()
+    SW0 = (ISW == 0)
+    SWN = (1 <= ISW <= 15)
+    SWJ = (16 <= ISW <= 25)
+    SWF = (26 <= ISW <= 35)
+    SWG = (36 <= ISW <= 45)
+    SWR = (46 <= ISW <= 55)
+    S = 0.5
+    FI, GI, RI = SR_STATE.DI1, SR_STATE.DI2, SR_STATE.DI3
+    SS2S = S * (S + 1.0) * (2.0 * S + 1.0)
+    FII2I = FI * (FI + 1.0) * (2.0 * FI + 1.0) if FI > 0 else 0.0
+    GII2I = GI * (GI + 1.0) * (2.0 * GI + 1.0) if GI > 0 else 0.0
+    RII2I = RI * (RI + 1.0) * (2.0 * RI + 1.0) if RI > 0 else 0.0
+    FIIQ = (FI + 1.0) * (2.0 * FI + 1.0) * (2.0 * FI + 3.0) / (FI * (2.0 * FI - 1.0)) if FI >= 1.0 else 0.0
+    GIIQ = (GI + 1.0) * (2.0 * GI + 1.0) * (2.0 * GI + 3.0) / (GI * (2.0 * GI - 1.0)) if GI >= 1.0 else 0.0
+    RIIQ = (RI + 1.0) * (2.0 * RI + 1.0) * (2.0 * RI + 3.0) / (RI * (2.0 * RI - 1.0)) if RI >= 1.0 else 0.0
+    BAVE = B if SR_STATE.IFAVE != 0 else 0.5 * (B + C)
+    BDIF = 0.25 * C if SR_STATE.IFAVE != 0 else 0.25 * (B - C)
+    AP = A - BAVE
+    T = np.zeros((4, 6))
+    T[1, 3] = -(EAA + EBB + ECC) / math.sqrt(3.0)
+    T[3, 1] = 0.5 * (EBB - ECC)
+    T[3, 2] = EAB
+    T[3, 3] = (2.0 * EAA - EBB - ECC) / math.sqrt(6.0)
+    T[3, 4] = -EAB
+    T[3, 5] = T[3, 1]
+    TC1 = np.zeros(6)
+    TQ1 = np.zeros(6)
+    CC1 = np.zeros((4, 6))
+    TC1[1] = (2.0 * TBB1 + TAA1) / math.sqrt(24.0)
+    TC1[2] = TAB1 / math.sqrt(6.0)
+    TC1[3] = 0.5 * TAA1
+    TC1[4] = -TC1[2]
+    TC1[5] = TC1[1]
+    TQ1[1] = (2.0 * XBB1 + XAA1) / math.sqrt(24.0)
+    TQ1[2] = XAB1 / math.sqrt(6.0)
+    TQ1[3] = 0.5 * XAA1
+    TQ1[4] = -TQ1[2]
+    TQ1[5] = TQ1[1]
+    CC1[1, 3] = -(CAA1 + CBB1 + CCC1) / math.sqrt(3.0)
+    CC1[3, 1] = 0.5 * (CBB1 - CCC1)
+    CC1[3, 3] = (2.0 * CAA1 - CBB1 - CCC1) / math.sqrt(6.0)
+    CC1[3, 5] = CC1[3, 1]
+    TC2 = np.zeros(6)
+    TQ2 = np.zeros(6)
+    CC2 = np.zeros((4, 6))
+    TC2[1] = (2.0 * TBB2 + TAA2) / math.sqrt(24.0)
+    TC2[2] = TAB2 / math.sqrt(6.0)
+    TC2[3] = 0.5 * TAA2
+    TC2[4] = -TC2[2]
+    TC2[5] = TC2[1]
+    TQ2[1] = (2.0 * XBB2 + XAA2) / math.sqrt(24.0)
+    TQ2[2] = XAB2 / math.sqrt(6.0)
+    TQ2[3] = 0.5 * XAA2
+    TQ2[4] = -TQ2[2]
+    TQ2[5] = TQ2[1]
+    CC2[1, 3] = -(CAA2 + CBB2 + CCC2) / math.sqrt(3.0)
+    CC2[3, 1] = 0.5 * (CBB2 - CCC2)
+    CC2[3, 3] = (2.0 * CAA2 - CBB2 - CCC2) / math.sqrt(6.0)
+    CC2[3, 5] = CC2[3, 1]
+    TC3 = np.zeros(6)
+    TQ3 = np.zeros(6)
+    CC3 = np.zeros((4, 6))
+    TC3[1] = (2.0 * TBB3 + TAA3) / math.sqrt(24.0)
+    TC3[2] = TAB3 / math.sqrt(6.0)
+    TC3[3] = 0.5 * TAA3
+    TC3[4] = -TC3[2]
+    TC3[5] = TC3[1]
+    TQ3[1] = (2.0 * XBB3 + XAA3) / math.sqrt(24.0)
+    TQ3[2] = XAB3 / math.sqrt(6.0)
+    TQ3[3] = 0.5 * XAA3
+    TQ3[4] = -TQ3[2]
+    TQ3[5] = TQ3[1]
+    CC3[1, 3] = -(CAA3 + CBB3 + CCC3) / math.sqrt(3.0)
+    CC3[3, 1] = 0.5 * (CBB3 - CCC3)
+    CC3[3, 3] = (2.0 * CAA3 - CBB3 - CCC3) / math.sqrt(6.0)
+    CC3[3, 5] = CC3[3, 1]
+    SR_STATE.H.fill(0.0)
+    IBSIZE = np.zeros(61, dtype=int)
+    JBSIZE = np.zeros(61, dtype=int)
+    N_arr = np.zeros(5000)
+    KA_arr = np.zeros(5000)
+    FJ_arr = np.zeros(5000)
+    F_arr = np.zeros(5000)
+    G_arr = np.zeros(5000)
+    for IBLOCK in range(1, SR_STATE.MXBLK + 1):
+        res = resolve_sr_basis(R, IBLOCK, ISS)
+        if res is None:
+            IBSIZE[IBLOCK + 1] = IBSIZE[IBLOCK]
+            continue
+        NU, JU, FU, GU = res
+        FNU, FNU2, F2NU, NNU = float(NU), NU * NU, 2.0 * NU + 1.0, NU * (NU + 1)
+        FNNU, F2JU, F2FU, F2GU = float(NNU), 2.0 * JU + 1.0, 2.0 * FU + 1.0, 2.0 * GU + 1.0
+        DSQFN = math.sqrt(FNU2 - 1.0) if NU != 0 else 0.0
+        GJ = 0.0 if NU == 0 else (JU * (JU + 1.0) - FNNU - 0.75) / (2.0 * FNNU)
+        ADD = ((HSJ * FNNU - DSJ + GJ * SSN + HSJK) * FNNU + BDIF - DSK + GJ * SSK + HSK) * FNNU
+        BJJ = ((HLJ * FNNU - DLJ + GJ * SLN) * FNNU + BAVE) * FNNU
+        BJJ2 = (HLJK * FNNU - DLJK + GJ * (SLKN + SLNK)) * FNNU + AP
+        BJJ4 = HLKJ * FNNU - DLK + GJ * SLK
+        BSJ = (HSJ * FNNU - DSJ + GJ * SSN + HSJK) * FNNU + BDIF - DSK + GJ * SSK + HSK
+        BSJ2 = HSJK * FNNU - DSK + GJ * SSK + 6.0 * HSK
+        for JBLOCK in range(1, IBLOCK + 1):
+            resL = resolve_sr_basis(R, JBLOCK, ISS)
+            if resL is None:
+                JBSIZE[JBLOCK + 1] = JBSIZE[JBLOCK]
+                continue
+            NL, JL, FL, GL = resL
+            NDIA = (NU == NL)
+            JDIA = (JU == JL)
+            FDIA = (FU == FL)
+            GDIA = (GU == GL)
+            FNL, FNL2, F2NL, FNNL = float(NL), NL * NL, 2.0 * NL + 1.0, NL * (NL + 1.0)
+            F2FL, F2GL = 2.0 * FL + 1.0, 2.0 * GL + 1.0
+            IDN = int(NU - NL)
+            if abs(IDN) > 2 or abs(JU - JL) > 2.0 or abs(FU - FL) > 2.0 or abs(GU - GL) > 2.0: continue
+            TRJ121 = TRANS_TBL[int(NU), 1, IDN + 2, 0] if abs(IDN) < 3 else 0.0
+            FSR_val = FSRK_0 = FSRK_2 = FSRK_3 = 0.0
+            if abs(NU - NL) <= 1 and JDIA and FDIA and GDIA:
+                FSR_val = math.sqrt(SS2S * F2NU * F2NL) * parity_sign(int(JU + S) + NL) * wigner_6j_fast(FNU, S, JU, S, FNL, 1.0) * 0.5
+                FN2NU = math.sqrt(FNNU * F2NU) if NU > 0 else 0.0
+                FN2NL = math.sqrt(FNNL * F2NL) if NL > 0 else 0.0
+                FSRK_0 = FSR_val * (parity_sign(0) * FN2NU * wigner_6j_fast(1.0, 1.0, 0.0, FNL, FNU, FNU) + FN2NL * wigner_6j_fast(1.0, 1.0, 0.0, FNU, FNL, FNL))
+                FSRK_2 = math.sqrt(5.0) * FSR_val * (parity_sign(2) * FN2NU * wigner_6j_fast(1.0, 1.0, 2.0, FNL, FNU, FNU) + FN2NL * wigner_6j_fast(1.0, 1.0, 2.0, FNU, FNL, FNL))
+                FSRK_3 = FSRK_2
+            FHFSG_val = FHF_val = FHFQ_val = FNRK_0 = FNRK_2 = 0.0
+            GHFSG_val = GHF_val = GHFQ_val = GNRK_0 = GNRK_2 = 0.0
+            RHFSG_val = RHF_val = RHFQ_val = RNRK_0 = RNRK_2 = 0.0
+            if abs(JU - JL) <= 1.0 and FDIA and GDIA:
+                FACTRS = parity_sign(NU + int(JL + S)) * wigner_6j_fast(FNU, JL, S, 1.0, S, JU)
+                FACTRH = math.sqrt(30.0 * F2NU * F2NL) * wigner_9j_fast(FNL, FNU, 2.0, S, S, 1.0, JL, JU, 1.0)
+                FFF = -parity_sign(int(JU + FI + FU)) * math.sqrt(FII2I * SS2S * F2JU * (2.0 * JL + 1.0)) * wigner_6j_fast(FI, JL, FU, JU, FI, 1.0)
+                if NDIA: FHFSG_val = FFF * FACTRS
+                FHF_val = FFF * FACTRH
+                if FI >= 1.0:
+                    FHFQ_val = 0.5 * parity_sign(NL + int(S + JU + JU + FI + FU)) * math.sqrt(FIIQ * F2JU * (2.0 * JL + 1.0) * F2NU * F2NL) * wigner_6j_fast(FI, JL, FU, JU, FI, 2.0) * wigner_6j_fast(FNL, JL, S, JU, FNU, 2.0)
+                if abs(NU - NL) <= 1:
+                    FNR = math.sqrt(FII2I * F2JU * (2.0 * JL + 1.0) * F2NU * F2NL) * parity_sign(int(FU + FI + JU + JU + S) + NU + 1) * wigner_6j_fast(JL, FI, FU, FI, JU, 1.0) * wigner_6j_fast(FNU, JU, S, JL, FNL, 1.0) * 0.5
+                    FNRK_0 = FNR * (parity_sign(0) * FN2NU * wigner_6j_fast(1.0, 1.0, 0.0, FNL, FNU, FNU) + FN2NL * wigner_6j_fast(1.0, 1.0, 0.0, FNU, FNL, FNL))
+                    FNRK_2 = math.sqrt(5.0) * FNR * (parity_sign(2) * FN2NU * wigner_6j_fast(1.0, 1.0, 2.0, FNL, FNU, FNU) + FN2NL * wigner_6j_fast(1.0, 1.0, 2.0, FNU, FNL, FNL))
+            if abs(JU - JL) <= 1.0 and GDIA and abs(FU - FL) <= 1.0:
+                FACTRS = parity_sign(NU + int(JL + S)) * wigner_6j_fast(FNU, JL, S, 1.0, S, JU)
+                FACTRH = math.sqrt(30.0 * F2NU * F2NL) * wigner_9j_fast(FNL, FNU, 2.0, S, S, 1.0, JL, JU, 1.0)
+                GGG = parity_sign(int(FU + FU + GU + JL + FI + GI)) * math.sqrt(GII2I * SS2S * F2JU * (2.0 * JL + 1.0) * F2FU * (2.0 * FL + 1.0)) * wigner_6j_fast(GU, GI, FL, 1.0, FU, GI) * wigner_6j_fast(FI, JL, FL, 1.0, FU, JU)
+                if NDIA: GHFSG_val = GGG * FACTRS
+                GHF_val = GGG * FACTRH
+                if GI >= 1.0:
+                    GHFQ_val = 0.5 * parity_sign(NL + int(S + JU + JL + FI + FU + FU + GI + GU)) * math.sqrt(GIIQ * F2JU * (2.0 * JL + 1.0) * F2NU * F2NL * F2FU * (2.0 * FL + 1.0)) * wigner_6j_fast(GI, FL, GU, FU, GI, 2.0) * wigner_6j_fast(FL, JL, FI, JU, FU, 2.0) * wigner_6j_fast(FNL, JL, S, JU, FNU, 2.0)
+                if abs(NU - NL) <= 1:
+                    GNR = math.sqrt(GII2I * F2FU * (2.0 * FL + 1.0) * F2JU * (2.0 * JL + 1.0) * F2NU * F2NL) * parity_sign(int(GU + GI + FU + FU + FI + JL + JU + S) + NU) * wigner_6j_fast(FL, GI, GU, GI, FU, 1.0) * wigner_6j_fast(FL, JL, FI, JU, FU, 1.0) * wigner_6j_fast(FNU, JU, S, JL, FNL, 1.0) * 0.5
+                    GNRK_0 = GNR * (parity_sign(0) * FN2NU * wigner_6j_fast(1.0, 1.0, 0.0, FNL, FNU, FNU) + FN2NL * wigner_6j_fast(1.0, 1.0, 0.0, FNU, FNL, FNL))
+                    GNRK_2 = math.sqrt(5.0) * GNR * (parity_sign(2) * FN2NU * wigner_6j_fast(1.0, 1.0, 2.0, FNL, FNU, FNU) + FN2NL * wigner_6j_fast(1.0, 1.0, 2.0, FNU, FNL, FNL))
+            if abs(GU - GL) <= 1.0 and abs(FU - FL) <= 1.0 and abs(JU - JL) <= 1.0:
+                FACTRS = parity_sign(NU + int(JL + S)) * wigner_6j_fast(FNU, JL, S, 1.0, S, JU)
+                FACTRH = math.sqrt(30.0 * F2NU * F2NL) * wigner_9j_fast(FNL, FNU, 2.0, S, S, 1.0, JL, JU, 1.0)
+                RRR = -parity_sign(int(GU + GU + FU + FL + JL + R + RI + GI + FI)) * math.sqrt(RII2I * SS2S * F2JU * (2.0 * JL + 1.0) * F2FU * (2.0 * FL + 1.0) * F2GU * (2.0 * GL + 1.0)) * wigner_6j_fast(R, RI, GL, 1.0, GU, RI) * wigner_6j_fast(GI, FL, GL, 1.0, GU, FU) * wigner_6j_fast(FI, JL, FL, 1.0, FU, JU)
+                if NDIA: RHFSG_val = RRR * FACTRS
+                RHF_val = RRR * FACTRH
+                if RI >= 1.0:
+                    RHFQ_val = 0.5 * parity_sign(NL + int(S + JU + JL + FI + FU + FL + GI + GU + GU + RI + R)) * math.sqrt(RIIQ * F2JU * (2.0 * JL + 1.0) * F2NU * F2NL * F2FU * (2.0 * FL + 1.0) * F2GU * (2.0 * GL + 1.0)) * wigner_6j_fast(RI, GL, R, GU, RI, 2.0) * wigner_6j_fast(GL, FL, GI, FU, GU, 2.0) * wigner_6j_fast(FL, JL, FI, JU, FU, 2.0) * wigner_6j_fast(FNL, JL, S, JU, FNU, 2.0)
+                if abs(NU - NL) <= 1:
+                    RNR = math.sqrt(RII2I * F2GU * (2.0 * GL + 1.0) * F2FU * (2.0 * FL + 1.0) * F2JU * (2.0 * JL + 1.0) * F2NU * F2NL) * parity_sign(int(R + RI + GU + GU + GI + FL + FU + FI + JL + JU + S) + NU + 1) * wigner_6j_fast(GL, RI, R, RI, GU, 1.0) * wigner_6j_fast(GL, FL, GI, FU, GU, 1.0) * wigner_6j_fast(FL, JL, FI, JU, FU, 1.0) * wigner_6j_fast(FNU, JU, S, JL, FNL, 1.0) * 0.5
+                    RNRK_0 = RNR * (parity_sign(0) * FN2NU * wigner_6j_fast(1.0, 1.0, 0.0, FNL, FNU, FNU) + FN2NL * wigner_6j_fast(1.0, 1.0, 0.0, FNU, FNL, FNL))
+                    RNRK_2 = math.sqrt(5.0) * RNR * (parity_sign(2) * FN2NU * wigner_6j_fast(1.0, 1.0, 2.0, FNL, FNU, FNU) + FN2NL * wigner_6j_fast(1.0, 1.0, 2.0, FNU, FNL, FNL))
+            KU0 = ISS if int(NU) % 2 == 0 else 1 - ISS
+            KL0 = ISS if int(NL) % 2 == 0 else 1 - ISS
+            IEU = IBSIZE[IBLOCK]
+            for KU in range(KU0, int(NU) + 1):
+                FLKK = float(KU * KU)
+                IEU += 1
+                if JBLOCK == IBLOCK:
+                    N_arr[IEU] = NU
+                    KA_arr[IEU] = KU
+                    FJ_arr[IEU] = JU
+                    F_arr[IEU] = FU
+                    G_arr[IEU] = GU
+                IEL = JBSIZE[JBLOCK]
+                for KL in range(KL0, int(NL) + 1):
+                    IEL += 1
+                    if abs(KL - KU) > 2: continue
+                    IQ = KL - KU
+                    IABIQ = abs(IQ) + 1
+                    HD_rot = HO_rot = 0.0
+                    if NDIA and JDIA and FDIA and GDIA and (SW0 or SWN or SWJ):
+                        if KU == KL:
+                            HD_rot = ((HLK * FLKK + BJJ4) * FLKK + BJJ2) * FLKK + BJJ
+                            if KU == 1 and KU0 == 0: HD_rot -= ADD
+                            if KU == 1 and KU0 != 0: HD_rot += ADD
+                            SR_STATE.H[IEL, IEU] = HD_rot
+                        elif abs(IQ) == 2:
+                            KK = max(KU, KL) - 1
+                            FLKX = float(KK * KK)
+                            SQQ = math.sqrt(max(0.0, (NNU - KK * (KK + 1)) * (NNU - KK * (KK - 1))))
+                            HO_rot = ((HSK * FLKX + BSJ2) * FLKX + BSJ) * SQQ
+                            if KK == 1: HO_rot *= math.sqrt(2.0)
+                            SR_STATE.H[IEL, IEU] = HO_rot
+                    if SWN: continue
+                    HD = HO = 0.0
+                    if JDIA and FDIA and GDIA and (SW0 or SWJ):
+                        if IABIQ <= 1: HD += FSRK_0 * wigner_3j_fast(int(NL), 0, int(NU), int(-KL), int(IQ), int(KU)) * T[1, IQ + 3]
+                        if IABIQ <= 3: HD += FSRK_2 * wigner_3j_fast(int(NL), 2, int(NU), int(-KL), int(IQ), int(KU)) * T[3, IQ + 3]
+                        if IQ == 0 and KL == 1: HO += FSRK_3 * TRJ121 * T[3, 1]
+                        if not NDIA:
+                            if IQ == 0:
+                                FKU = float(KU)
+                                HD -= 0.5 * FKU / FNU * math.sqrt(max(0.0, FNU2 - FLKK)) * (SLK * FLKK + SLNK * FNU2)
+                                if KU == 1: HO -= SSK * DSQFN * 0.5
+                            elif IABIQ == 3:
+                                KS = -KU if IQ > 0 else KU
+                                NKPL = NU + KS
+                                NKMI = NU - KS
+                                val_sqrt = float(NKPL * (NKPL - 1) * (NKPL - 2) * (NKMI + 1))
+                                if val_sqrt > 0:
+                                    HD -= SSK / (FNU * 4.0) * math.sqrt(val_sqrt) * float(KU * NKMI + (KU + IQ) * (NKMI + 2))
+                    if not SWJ:
+                        THREEJ = TRANS_TBL[int(NU), int(KU), IDN + 2, IQ + 2]
+                        if FDIA and GDIA and (SW0 or SWF):
+                            HD += FHF_val * THREEJ * TC1[IQ + 3] + FHFQ_val * THREEJ * TQ1[IQ + 3]
+                            if KU == KL and NDIA: HD += FHFSG_val * FCNT1
+                            if IQ == 0 and KL == 1: HO += FHF_val * TRJ121 * TC1[1] + FHFQ_val * TRJ121 * TQ1[1]
+                        if IABIQ <= 1: HD += FNRK_0 * wigner_3j_fast(int(NL), 0, int(NU), int(-KL), int(IQ), int(KU)) * CC1[1, IQ + 3]
+                        if IABIQ <= 3: HD += FNRK_2 * wigner_3j_fast(int(NL), 2, int(NU), int(-KL), int(IQ), int(KU)) * CC1[3, IQ + 3]
+                        if IQ == 0 and KL == 1: HO += FNRK_2 * TRJ121 * CC1[3, 1]
+                        if GDIA and (SW0 or SWG):
+                            HD += GHF_val * THREEJ * TC2[IQ + 3] + GHFQ_val * THREEJ * TQ2[IQ + 3]
+                            if KU == KL and NDIA: HD += GHFSG_val * FCNT2
+                            if IQ == 0 and KL == 1: HO += GHF_val * TRJ121 * TC2[1] + GHFQ_val * TRJ121 * TQ2[1]
+                        if IABIQ <= 1: HD += GNRK_0 * wigner_3j_fast(int(NL), 0, int(NU), int(-KL), int(IQ), int(KU)) * CC2[1, IQ + 3]
+                        if IABIQ <= 3: HD += GNRK_2 * wigner_3j_fast(int(NL), 2, int(NU), int(-KL), int(IQ), int(KU)) * CC2[3, IQ + 3]
+                        if IQ == 0 and KL == 1: HO += GNRK_2 * TRJ121 * CC2[3, 1]
+                        if SW0 or SWR:
+                            HD += RHF_val * THREEJ * TC3[IQ + 3] + RHFQ_val * THREEJ * TQ3[IQ + 3]
+                            if KU == KL and NDIA: HD += RHFSG_val * FCNT3
+                            if IQ == 0 and KL == 1: HO += RHF_val * TRJ121 * TC3[1] + RHFQ_val * TRJ121 * TQ3[1]
+                        if IABIQ <= 1: HD += RNRK_0 * wigner_3j_fast(int(NL), 0, int(NU), int(-KL), int(IQ), int(KU)) * CC3[1, IQ + 3]
+                        if IABIQ <= 3: HD += RNRK_2 * wigner_3j_fast(int(NL), 2, int(NU), int(-KL), int(IQ), int(KU)) * CC3[3, IQ + 3]
+                        if IQ == 0 and KL == 1: HO += RNRK_2 * TRJ121 * CC3[3, 1]
+                    if (IQ > 0 and KU == 0) or (IQ < 0 and KL == 0): HD *= math.sqrt(2.0)
+                    if KL0 == 0: HO = -HO
+                    SR_STATE.H[IEL, IEU] += HD + HO
+        IBSIZE[IBLOCK + 1] = IEU
+        JBSIZE[JBLOCK + 1] = IEL
+    MSIZE = IEU
+    Hblk = SR_STATE.H[1:MSIZE + 1, 1:MSIZE + 1].copy()
+    SR_STATE.H[1:MSIZE + 1, 1:MSIZE + 1] = np.triu(Hblk) + np.triu(Hblk, 1).T
+    return MSIZE, N_arr, KA_arr, FJ_arr, F_arr, G_arr
+
+# ===================================================================
+# meow...meow...meow
+# ===================================================================
+def solve_sr_energies(N_in, K_in, FJ_in, F_in, G_in, R_in, NPT, ISS, IDM, KDM, IRD, ISPIN):
+    SR_STATE.P[1:61] = SR_STATE.PAR[1:61]
+    MSIZE, NT, KT, FJT, FT, GT = build_sr_hamiltonian(R_in, ISS, 0)
+    Hblk = SR_STATE.H[1:MSIZE + 1, 1:MSIZE + 1].copy()
+    evals, evecs = np.linalg.eigh(Hblk)
+    absE = np.abs(evecs)
+    col = np.empty(MSIZE, dtype=int)
+    if MSIZE > 0:
+        used = set()
+        for b in np.argsort(-absE.max(axis=1)):
+            row = absE[b].copy()
+            if used: row[list(used)] = -1.0
+            c = int(np.argmax(row))
+            used.add(c)
+            col[b] = c
+    E_by_basis = evals[col] if MSIZE > 0 else evals
+    S_by_basis = evecs[:, col] if MSIZE > 0 else evecs
+    SR_STATE.H.fill(0.0)
+    if MSIZE > 0: SR_STATE.H[1:MSIZE + 1, 1:MSIZE + 1] = np.diag(E_by_basis)
+    S_mat, NT_arr, KT_arr = S_by_basis, NT[1:MSIZE + 1], KT[1:MSIZE + 1]
+    FJT_arr, FT_arr, GT_arr = FJT[1:MSIZE + 1], FT[1:MSIZE + 1], GT[1:MSIZE + 1]
+    EN = np.zeros(IDM + 1)
+    IT = np.zeros(IDM + 1, dtype=int)
+    for I in range(1, NPT + 1):
+        m = ((np.abs(N_in[I] - NT_arr) < 1e-4) & (np.abs(K_in[I] - KT_arr) < 1e-4) &
+             (np.abs(FJ_in[I] - FJT_arr) < 1e-4) & (np.abs(F_in[I] - FT_arr) < 1e-4) &
+             (np.abs(G_in[I] - GT_arr) < 1e-4))
+        j = np.nonzero(m)[0]
+        if j.size:
+            IT[I] = int(j[0]) + 1
+            EN[I] = E_by_basis[j[0]]
+    AV = np.zeros((KDM + 1, IDM + 1))
+    for I in range(1, SR_STATE.NFVAR + 1):
+        IPAR = SR_STATE.NIND[I]
+        SR_STATE.P[:] = 0.0
+        SR_STATE.P[IPAR] = 1.0
+        build_sr_hamiltonian(R_in, ISS, IPAR)
+        H_deriv = SR_STATE.H[1:MSIZE + 1, 1:MSIZE + 1]
+        idx = np.nonzero(IT[1:NPT + 1])[0] + 1
+        if idx.size:
+            Vmat = S_mat[:, IT[idx] - 1]
+            AV[I, idx] = np.sum(Vmat * (H_deriv @ Vmat), axis=0)
+    return EN, AV, S_mat, NT_arr, KT_arr, FJT_arr, FT_arr, GT_arr
+
+def solve_least_squares(U, V, W, NVAR, LINES):
+    w = W[1:LINES + 1]
+    mask = w != 0.0
+    NLINES = int(mask.sum())
+    if NLINES == 0: return np.zeros(61), np.zeros(61), 0.0
+    Uw = U[1:LINES + 1, 1:NVAR + 1][mask] * np.sqrt(w[mask])[:, None]
+    Vw = V[1:LINES + 1][mask] * np.sqrt(w[mask])
+    DNFp = 1.0 / np.sqrt((Uw**2).sum(axis=0))
+    DNFr = 1.0 / np.sqrt((Vw**2).sum()) if NLINES else 1.0
+    Un = Uw * DNFp[None, :]
+    bn = Vw * DNFr
+    A_mat = Un.T @ Un
+    np.fill_diagonal(A_mat, 1.0)
+    b_vec = Un.T @ bn
+    Xn = np.linalg.solve(A_mat, b_vec)
+    Z3sum = float(Xn @ b_vec)
+    Z0 = 1.0 / DNFr
+    Z3 = (1.0 - Z3sum) * (Z0**2) / max(float(NLINES - NVAR), 1.0)
+    SIGMA = math.sqrt(max(0.0, Z3))
+    C_mat = np.linalg.inv(A_mat)
+    SE = np.zeros(61)
+    SE[1:NVAR + 1] = DNFp * np.sqrt(np.maximum(np.diag(C_mat), 0.0)) * SIGMA
+    X_out = np.zeros(61)
+    X_out[1:NVAR + 1] = Xn * DNFp * Z0
+    return X_out, SE, SIGMA
+
+# ===================================================================
+# meow
+# ===================================================================
+_TRANSITION_M_CACHE = {}
+def build_transition_matrix(key_u, key_l, eigenvectors, num_spins):
+    ck = (id(eigenvectors), key_u, key_l)
+    hit = _TRANSITION_M_CACHE.get(ck)
+    if hit is not None: return hit
+    R_u = key_u[0]
+    R_l = key_l[0]
+    S_u, NT_u, KT_u, FJT_u, FT_u, GT_u = eigenvectors[key_u]
+    S_l, NT_l, KT_l, FJT_l, FT_l, GT_l = eigenvectors[key_l]
+    I1 = SR_STATE.DI1
+    I2 = SR_STATE.DI2 if num_spins >= 2 else 0.0
+    I3 = SR_STATE.DI3 if num_spins == 3 else 0.0
+    nu = len(NT_u)
+    nl = len(NT_l)
+    FCU = np.sqrt((2 * NT_u + 1) * (2 * FJT_u + 1) * (2 * FT_u + 1) * (2 * GT_u + 1) * (2 * R_u + 1))
+    FCL = np.sqrt((2 * NT_l + 1) * (2 * FJT_l + 1) * (2 * FT_l + 1) * (2 * GT_l + 1) * (2 * R_l + 1))
+    M = np.zeros((nu, nl))
+    for L in range(nu):
+        NXU, KXU, FJXU, FXU, GXU = NT_u[L], KT_u[L], FJT_u[L], FT_u[L], GT_u[L]
+        for Q in range(nl):
+            NXL, KXL = NT_l[Q], KT_l[Q]
+            dK = KXU - KXL
+            if dK != 0 and abs(dK) != 1: continue
+            FJXL, FXL, GXL = FJT_l[Q], FT_l[Q], GT_l[Q]
+            SGN = parity_sign(int(R_l + I3 + GXU + GXL + I2 + FXU + FXL + I1 + FJXU + FJXL))
+            RCH = (wigner_6j_fast(I3, GXU, R_u, 1.0, R_l, GXL) * wigner_6j_fast(I2, FXU, GXU, 1.0, GXL, FXL) *
+                   wigner_6j_fast(I1, FJXU, FXU, 1.0, FXL, FJXL) * wigner_6j_fast(NXU, FJXU, 0.5, FJXL, NXL, 1.0) *
+                   wigner_3j_fast(NXU, 1, NXL, -KXU, dK, KXL))
+            M[L, Q] = SGN * FCU[L] * FCL[Q] * RCH
+    val = (M, S_u, S_l, eigenvectors)
+    _TRANSITION_M_CACHE[ck] = val
+    return val
+
+def calc_transition_intensity(row, eigenvectors, num_spins, mu_a, mu_b, mu_c):
+    N_u, Ka_u, Kc_u, J_u = int(row['N_p']), int(row['Ka_p']), int(row['Kc_p']), row['J_p']
+    F1_u = row['F1_p'] if num_spins >= 2 else row['F_p']
+    F2_u = row['F2_p'] if num_spins == 3 else row['F_p']
+    F_u = row['F_p']
+    ISS_u = int(Kc_u) % 2
+    R_u = F_u
+    N_l, Ka_l, Kc_l, J_l = int(row['N_pp']), int(row['Ka_pp']), int(row['Kc_pp']), row['J_pp']
+    F1_l = row['F1_pp'] if num_spins >= 2 else row['F_pp']
+    F2_l = row['F2_pp'] if num_spins == 3 else row['F_pp']
+    F_l = row['F_pp']
+    ISS_l = int(Kc_l) % 2
+    R_l = F_l
+    dKa = abs(Ka_u - Ka_l)
+    dKc = abs(Kc_u - Kc_l)
+    mu2 = mu_a**2 if dKa % 2 == 0 else (mu_c**2 if dKc % 2 == 0 else mu_b**2)
+    if mu2 == 0.0:
+        if mu_a == 0.0 and mu_b == 0.0 and mu_c == 0.0: mu2 = 1.0
+        else: return math.log10(1e-10)
+    ku = (R_u, ISS_u)
+    kl = (R_l, ISS_l)
+    if ku not in eigenvectors or kl not in eigenvectors: return math.log10(1e-10)
+    S_u, NT_u, KT_u, FJT_u, FT_u, GT_u = eigenvectors[ku]
+    S_l, NT_l, KT_l, FJT_l, FT_l, GT_l = eigenvectors[kl]
+    mu = np.nonzero((np.abs(NT_u - N_u) < 1e-4) & (np.abs(KT_u - Ka_u) < 1e-4) &
+                    (np.abs(FJT_u - J_u) < 1e-4) & (np.abs(FT_u - F1_u) < 1e-4) &
+                    (np.abs(GT_u - F2_u) < 1e-4))[0]
+    ml = np.nonzero((np.abs(NT_l - N_l) < 1e-4) & (np.abs(KT_l - Ka_l) < 1e-4) &
+                    (np.abs(FJT_l - J_l) < 1e-4) & (np.abs(FT_l - F1_l) < 1e-4) &
+                    (np.abs(GT_l - F2_l) < 1e-4))[0]
+    if mu.size == 0 or ml.size == 0: return math.log10(1e-10)
+    idx_u, idx_l = int(mu[0]), int(ml[0])
+    M, Su, Sl, _ref = build_transition_matrix(ku, kl, eigenvectors, num_spins)
+    AV = Su[:, idx_u] @ M @ Sl[:, idx_l]
+    total_S = (AV**2) * mu2
+    return math.log10(max(1e-10, total_S * row['Freq'] * 1e-6))
+
+# ===================================================================
+# meow_generator of states n energy levels
+# ===================================================================
+def generate_all_levels(JMAX):
+    SR_STATE.P[1:61] = SR_STATE.PAR[1:61]
+    states = []
+    eigenvectors = {}
+    max_F = JMAX + 1 + SR_STATE.DI1 + SR_STATE.DI2 + SR_STATE.DI3 + 0.5
+    f0 = (0.5 + SR_STATE.DI1 + SR_STATE.DI2 + SR_STATE.DI3) % 1.0
+    F_val = f0
+    while F_val <= max_F + 1e-9:
+        for ISS in (0, 1):
+            MSIZE, NT, KT, FJT, FT, GT = build_sr_hamiltonian(float(F_val), ISS, 0)
+            if MSIZE == 0: continue
+            NTs = NT[1:MSIZE + 1]
+            if np.max(np.abs(NTs - np.round(NTs))) > 1e-6: continue
+            Hblk = SR_STATE.H[1:MSIZE + 1, 1:MSIZE + 1].copy()
+            evals, evecs = np.linalg.eigh(Hblk)
+            absE = np.abs(evecs)
+            col = np.empty(MSIZE, dtype=int)
+            used = set()
+            for b in np.argsort(-absE.max(axis=1)):
+                row = absE[b].copy()
+                if used: row[list(used)] = -1.0
+                c = int(np.argmax(row))
+                used.add(c)
+                col[b] = c
+            E_by_basis = evals[col]
+            S_by_basis = evecs[:, col]
+            KTs = KT[1:MSIZE + 1]
+            FJTs = FJT[1:MSIZE + 1]
+            FTs = FT[1:MSIZE + 1]
+            GTs = GT[1:MSIZE + 1]
+            eigenvectors[(F_val, ISS)] = (S_by_basis, NTs, KTs, FJTs, FTs, GTs)
+            for b in range(MSIZE):
+                Nv = int(round(NTs[b]))
+                if Nv > JMAX + 1: continue
+                Kav = int(round(abs(KTs[b])))
+                Kcv = Nv - Kav if (Nv - Kav) % 2 == ISS else Nv - Kav + 1
+                E = E_by_basis[b]
+                if not np.isfinite(E): continue
+                states.append({'N': Nv, 'Ka': Kav, 'Kc': Kcv, 'J': FJTs[b],
+                               'F1': FTs[b], 'F2': GTs[b], 'F': F_val,
+                               'ISS': ISS, 'E': E})
+        F_val += 1.0
+    return states, eigenvectors
+
+def build_transition_catalog(states, eigenvectors, num_spins, mu_a, mu_b, mu_c, FMIN, FMAX, TEMP, LInt):
+    kT = 20836.619 * TEMP
+    all_zero_dip = (mu_a == 0.0 and mu_b == 0.0 and mu_c == 0.0)
+    E0 = min((s['E'] for s in states), default=0.0)
+    trans = []
+    byN = {}
+    for s in states: byN.setdefault(s['N'], []).append(s)
+    for Nu in byN:
+        for Nl in (Nu - 1, Nu, Nu + 1):
+            if Nl < 0 or Nl not in byN: continue
+            if Nu == 0 and Nl == 0: continue
+            for u in byN[Nu]:
+                for l in byN[Nl]:
+                    dF = abs(u['F'] - l['F'])
+                    if dF > 1 or (u['F'] == 0 and l['F'] == 0): continue
+                    dKa = abs(u['Ka'] - l['Ka'])
+                    dKc = abs(u['Kc'] - l['Kc'])
+                    if dKa % 2 == 0 and dKc % 2 != 0:   mu2 = mu_a**2
+                    elif dKa % 2 != 0 and dKc % 2 != 0: mu2 = mu_b**2
+                    elif dKa % 2 != 0 and dKc % 2 == 0: mu2 = mu_c**2
+                    else: continue
+                    if mu2 < 1e-10 and not all_zero_dip: continue
+                    freq = u['E'] - l['E']
+                    if freq <= 0 or freq < FMIN or freq > FMAX: continue
+                    boltz = math.exp(-(l['E'] - E0) / kT) - math.exp(-(u['E'] - E0) / kT)
+                    if boltz <= 0: continue
+                    row_dict = {
+                        'N_p': u['N'], 'Ka_p': u['Ka'], 'Kc_p': u['Kc'], 'J_p': u['J'],
+                        'F1_p': u['F1'], 'F2_p': u['F2'], 'F_p': u['F'],
+                        'N_pp': l['N'], 'Ka_pp': l['Ka'], 'Kc_pp': l['Kc'], 'J_pp': l['J'],
+                        'F1_pp': l['F1'], 'F2_pp': l['F2'], 'F_pp': l['F'],
+                        'Freq': freq}
+                    log_raw = calc_transition_intensity(row_dict, eigenvectors, num_spins, mu_a, mu_b, mu_c)
+                    S_exact = 10**log_raw
+                    if S_exact <= 1e-10: continue
+                    trans.append({'freq': freq, 'i_abs': boltz * S_exact, 'u': u, 'l': l})
+    if trans:
+        mx = max(t['i_abs'] for t in trans)
+        for t in trans: t['log_int'] = math.log10((t['i_abs'] / mx) + 1e-35)
+        trans = [t for t in trans if t['log_int'] >= LInt]
+    trans.sort(key=lambda x: x['freq'])
+    return trans
+
+# ===================================================================
+# 2. meow 4 input file
+# ===================================================================
+class P:
+    FORMAT = 'SRR'
+    MODE = 'SRR'
+    STATISTICS = 0
+    SPINS = []
+    S = 0.5
+    A = B = C = DJ = DJK = DK = dJ = dK = d1 = d2 = 0.0
+    HJ = HJK = HKJ = HK = 0.0
+    hJ = hJK = hK = 0.0
+    h1 = h2 = h3 = 0.0
+    LJ = LJK = LKJ = LKJ2 = LK = 0.0
+    lJ = lJK = lKJ = lK = 0.0
+    l1 = l2 = l3 = l4 = 0.0
+    Xaa = Xbb_Xcc = Xab = Xac = Xbc = 0.0
+    Xaa2 = Xbb_Xcc2 = Xab2 = Xac2 = Xbc2 = 0.0
+    Xaa3 = Xbb_Xcc3 = Xab3 = Xac3 = Xbc3 = 0.0
+    Xaa4 = Xbb_Xcc4 = Xab4 = Xac4 = Xbc4 = 0.0
+    Xaa5 = Xbb_Xcc5 = Xab5 = Xac5 = Xbc5 = 0.0
+    Xaa_p = Xaa_m = Xbb_Xcc_p = Xbb_Xcc_m = Xab_p = Xab_m = Xac_p = Xac_m = Xbc_p = Xbc_m = 0.0
+    DSN = DSNK = DSK = dSN = dSK = 0.0
+    Eaa = Ebb = Ecc = 0.0
+    Eab = Ebc = Eac = 0.0
+    Caa = Cbb = Ccc = Caa2 = Cbb2 = Ccc2 = Caa3 = Cbb3 = Ccc3 = Caa4 = Cbb4 = Ccc4 = Caa5 = Cbb5 = Ccc5 = 0.0
+    Caa_p = Caa_m = Cbb_p = Cbb_m = Ccc_p = Ccc_m = 0.0
+    AF = TAA = TBB_TCC = AF2 = TAA2 = TBB_TCC2 = AF3 = TBB_TCC3 = 0.0
+    TAB = TAB2 = TAB3 = 0.0
+    Daa = Dbb_Dcc = 0.0
+    AF4 = TAA4 = TBB_TCC4 = TAB4 = CAA4 = CBB4 = CCC4 = 0.0
+    AF5 = TAA5 = TBB_TCC5 = TAB5 = CAA5 = CBB5 = CCC5 = 0.0
+    F0 = 160.0
+    V3 = 1000.0
+    DELTA = 0.0
+    EPSILON = 0.0
+    VT_MAX = 5
+    F = RHO_a = RHO_b = I_ALPHA = 0.0
+    EXCHANGE_AXIS = 'c'
+    REDUCTION = 'A'
+    REP = 'Ir'
+    TEMP = 300.0
+    JMIN = 0
+    JMAX = 10
+    FMIN = 0.0
+    FMAX = 20000.0
+    MUA = 1.0
+    MUB = 0.0
+    MUC = 0.0
+    FTH = 0.01
+    FDIF = 0.0025
+    OLVL = 0
+    DUMP = 1.0
+    PUBL = 1
+    DIAG = 1
+    eQq_I = 2292.712
+    kb_MHz = 20836.619
+    LInt = -99.0
+
+class Run:
+    NAME = ''
+    LINES = []
+    VARY = []
+    NCY = 10
+    INIT_A = INIT_B = INIT_C = 0.0
+    MANIFOLDS = []
+
+#  2-spin SRR line lists:
+#   'I'  = total nuclear spin I1+I2 (e.g. 1,2-dichloroethane N S2Cl2 files)
+#   'F1' = intermediate coupling F1 = J + I1 (heteronuclear convention)
+SRR_TWO_SPIN_LABEL = 'I'
+
+@dataclass
+class Line:
+    N1: int
+    K1: int
+    Kp1: int
+    N2: int
+    K2: int
+    Kp2: int
+    freq: float
+    weight: float
+    error: float
+    J1: Optional[float] = None
+    F1_1: Optional[float] = None
+    F1_2: Optional[float] = None
+    F1_3: Optional[float] = None
+    F1_4: Optional[float] = None
+    F1: Optional[float] = None
+    J2: Optional[float] = None
+    F2_1: Optional[float] = None
+    F2_2: Optional[float] = None
+    F2_3: Optional[float] = None
+    F2_4: Optional[float] = None
+    F2: Optional[float] = None
+    I1: Optional[float] = None
+    I2: Optional[float] = None
+    Sym: int = 0
+    calc: float = 0.0
+    res: float = 0.0
+    Manifold: int = 1
+
+# ===================================================================
+# 3. Universal parser 
+# ===================================================================
+def parse_input(path: str) -> None:
+    global SRR_TWO_SPIN_LABEL
+    try:
+        with open(path, encoding='utf-8', errors='ignore') as f: txt = f.read()
+    except FileNotFoundError:
+        print(f"Error: {path} not found.")
+        sys.exit(1)
+    lines = txt.splitlines()
+    if not lines: return
+    Run.NAME = lines[0].strip()
+    Run.LINES = []
+    Run.VARY = []
+    P.SPINS = []
+    Run.MANIFOLDS = []
+    SR_STATE.SYM_MODE = False
+    SR_STATE.PAR.fill(0.0)
+    SR_STATE.NIND.fill(0)
+    SR_STATE.NFVAR = 0
+    idx = 0
+    trans_start = -1
+    while idx < len(lines):
+        raw = lines[idx].strip()
+        if raw.upper().startswith('TRANSITIONS') or raw.upper().startswith('TRANSI'):
+            trans_start = idx
+            break
+        parts = raw.split()
+        if len(parts) == 1 and parts[0].upper() == 'SYM':
+            SR_STATE.SYM_MODE = True
+            idx += 1
+            continue
+        if len(parts) >= 2:
+            key = parts[0].upper()
+            alias_map = {
+                'EAA': 'EAA', 'EBB': 'EBB', 'ECC': 'ECC', 'EPSAA': 'EAA', 'EPSBB': 'EBB', 'EPSCC': 'ECC',
+                'DSN': 'DSN', 'DELTANS': 'DSN', 'DNS': 'DSN', 'DSNK': 'DSNK', 'DELTANKS': 'DSNK', 'DNKS': 'DSNK',
+                'DSK': 'DSK', 'DELTAKS': 'DSK', 'DKS': 'DSK', 'DSJ': 'DSJ', 'DELNS': 'DSJ', 'DSK2': 'dSK', 'DELKS': 'dSK',
+                'HJ': 'HJ', 'HLN': 'HJ', 'HJK': 'HJK', 'HLNK': 'HJK', 'HKJ': 'HKJ', 'HLKN': 'HKJ', 'HK': 'HK', 'HLK': 'HK',
+                'HJ_': 'hJ', 'HSN': 'hJ', 'HJK_': 'hJK', 'HSNK': 'hJK', 'HK_': 'hK', 'HSK': 'hK', 'H1': 'h1', 'H2': 'h2', 'H3': 'h3',
+                'LJ': 'LJ', 'LLN': 'LJ', 'LJK': 'LJK', 'LLNK': 'LJK', 'LKJ': 'LKJ', 'LLKN': 'LKJ', 'LKJ2': 'LKJ2', 'LLKJ': 'LKJ2',
+                'LK': 'LK', 'LLK': 'LK', 'LJ_': 'lJ', 'LSN': 'lJ', 'LJK_': 'lJK', 'LSNK': 'lJK', 'LKJ_': 'lKJ', 'LSKN': 'lKJ',
+                'LK_': 'lK', 'LSK': 'lK', 'L1': 'l1', 'L2': 'l2', 'L3': 'l3', 'L4': 'l4',
+                'XAA(H1)': 'XAA', 'XBB-XCC(H1)': 'XBB-XCC', 'XBB_XCC(H1)': 'XBB_XCC', 'XAB(H1)': 'XAB', 'XAC(H1)': 'XAC', 'XBC(H1)': 'XBC',
+                'XAA(H2)': 'XAA2', 'XBB-XCC(H2)': 'XBB-XCC2', 'XBB_XCC(H2)': 'XBB_XCC2', 'XAB(H2)': 'XAB2', 'XAC(H2)': 'XAC2', 'XBC(H2)': 'XBC2',
+                'XAA(H3)': 'XAA3', 'XBB-XCC(H3)': 'XBB-XCC3', 'XBB_XCC(H3)': 'XBB_XCC3', 'XAB(H3)': 'XAB3', 'XAC(H3)': 'XAC3', 'XBC(H3)': 'XBC3',
+                'XAA(H4)': 'XAA4', 'XBB-XCC(H4)': 'XBB-XCC4', 'XBB_XCC(H4)': 'XBB_XCC4', 'XAB(H4)': 'XAB4', 'XAC(H4)': 'XAC4', 'XBC(H4)': 'XBC4',
+                'XAA(H5)': 'XAA5', 'XBB-XCC(H5)': 'XBB-XCC5', 'XBB_XCC(H5)': 'XBB_XCC5', 'XAB(H5)': 'XAB5', 'XAC(H5)': 'XAC5', 'XBC(H5)': 'XBC5',
+                'XAA1': 'XAA', 'XBB1': 'XBB', 'XCC1': 'XCC', 'XAB1': 'XAB', 'XAC1': 'XAC', 'XBC1': 'XBC',
+                'XAA2': 'XAA2', 'XBB2': 'XBB2', 'XCC2': 'XCC2', 'XAB2': 'XAB2', 'XAC2': 'XAC2', 'XBC2': 'XBC2',
+                'XAA3': 'XAA3', 'XBB3': 'XBB3', 'XCC3': 'XCC3', 'XAB3': 'XAB3', 'XAC3': 'XAC3', 'XBC3': 'XBC3',
+                'XAA4': 'XAA4', 'XBB4': 'XBB4', 'XCC4': 'XCC4', 'XAB4': 'XAB4', 'XAC4': 'XAC4', 'XBC4': 'XBC4',
+                'XAA5': 'XAA5', 'XBB5': 'XBB5', 'XCC5': 'XCC5', 'XAB5': 'XAB5', 'XAC5': 'XAC5', 'XBC5': 'XBC5',
+                'CAA1': 'CAA', 'CBB1': 'CBB', 'CCC1': 'CCC', 'CAA2': 'CAA2', 'CBB2': 'CBB2', 'CCC2': 'CCC2',
+                'CAA3': 'CAA3', 'CBB3': 'CBB3', 'CCC3': 'CCC3', 'CAA4': 'CAA4', 'CBB4': 'CBB4', 'CCC4': 'CCC4',
+                'CAA5': 'CAA5', 'CBB5': 'CBB5', 'CCC5': 'CCC5', 'AA1': 'TAA', 'BB1': 'TBB', 'CC1': 'TCC', 'AF1': 'AF',
+                'AA2': 'TAA2', 'BB2': 'TBB2', 'CC2': 'TCC2', 'AF2': 'AF2', 'AA3': 'TAA3', 'BB3': 'TBB3', 'CC3': 'TCC3', 'AF3': 'AF3',
+                'AA4': 'TAA4', 'BB4': 'TBB4', 'CC4': 'TCC4', 'AF4': 'AF4', 'AA5': 'TAA5', 'BB5': 'TBB5', 'CC5': 'TCC5', 'AF5': 'AF5',
+                'AF(H1)': 'AF', 'TAA(H1)': 'TAA', 'TBB(H1)': 'TBB', 'TCC(H1)': 'TCC', 'AF(H2)': 'AF2', 'TAA(H2)': 'TAA2', 'TBB(H2)': 'TBB2', 'TCC(H2)': 'TCC2',
+                'AF(H3)': 'AF3', 'TAA(H3)': 'TAA3', 'TBB(H3)': 'TBB3', 'TCC(H3)': 'TCC3', 'AF(H4)': 'AF4', 'TAA(H4)': 'TAA4', 'TBB(H4)': 'TBB4', 'TCC(H4)': 'TCC4',
+                'AF(H5)': 'AF5', 'TAA(H5)': 'TAA5', 'TBB(H5)': 'TBB5', 'TCC(H5)': 'TCC5',
+                '(EAB+EBA)/2': 'EAB', 'TAB(H1)': 'TAB', 'CAA(H1)': 'CAA', 'TAB(H2)': 'TAB2', 'CAA(H2)': 'CAA2', 'TAB(H3)': 'TAB3', 'CAA(H3)': 'CAA3',
+                'TAB(H4)': 'TAB4', 'CAA(H4)': 'CAA4', 'TAB(H5)': 'TAB5', 'CAA(H5)': 'CAA5'
+            }
+            if key in alias_map: key = alias_map[key]
+            if key in ['FORMAT', 'TEMP', 'MUA', 'MUB', 'MUC', 'LINT', 'FMIN', 'FMAX', 'JMIN', 'JMAX', 'ITER', 'REDUCTION', 'REP', 'FTH', 'FDIF', 'OLVL', 'DUMP', 'PUBL', 'DIAG', 'EQQ_I', 'VT_MAX', 'STATISTICS', 'EXCHANGE_AXIS']:
+                try:
+                    if key in ['JMIN', 'JMAX', 'ITER', 'OLVL', 'PUBL', 'DIAG', 'VT_MAX', 'STATISTICS']: val = int(float(parts[1]))
+                    elif key in ['REDUCTION', 'REP', 'FORMAT', 'EXCHANGE_AXIS']: val = parts[1]
+                    else: val = float(parts[1])
+                    if key == 'ITER': Run.NCY = val
+                    elif key == 'REDUCTION': P.REDUCTION = val.upper()
+                    elif key == 'REP': P.REP = val
+                    elif key == 'EQQ_I': P.eQq_I = val
+                    elif key == 'EXCHANGE_AXIS': P.EXCHANGE_AXIS = val
+                    elif key == 'FORMAT': P.FORMAT = P.MODE = val.upper()
+                    else: setattr(P, key, val)
+                except: pass
+            elif key == 'SYM':
+                SR_STATE.SYM_MODE = True
+            elif key == 'SPIN':
+                toks = parts[1:]
+                if toks and toks[-1].upper() == 'SYM':
+                    SR_STATE.SYM_MODE = True
+                    toks = toks[:-1]
+                for x in toks: P.SPINS.append(float(x))
+                if not Run.MANIFOLDS:
+                    Run.MANIFOLDS = [tuple((P.SPINS + [0.0, 0.0, 0.0])[:3])]
+            elif key in [
+                'A', 'B', 'C', 'DJ', 'DJK', 'DK', 'DELTAJ', 'DELTAK', 'D1', 'D2',
+                'DSN', 'DSNK', 'DSK', 'DSJ', 'dSN', 'dSK', 'HJ', 'HJK', 'HKJ', 'HK', 'hJ', 'hJK', 'hK',
+                'h1', 'h2', 'h3', 'LJ', 'LJK', 'LKJ', 'LKJ2', 'LK', 'lJ', 'lJK', 'lKJ', 'lK', 'l1', 'l2', 'l3', 'l4',
+                'SLN', 'SLNK', 'SLKN', 'SLK', 'SSN', 'SSK',
+                'XAA', 'XBB-XCC', 'XBB_XCC', 'XAB', 'XAC', 'XBC', 'XBB', 'XCC', 'CAA', 'CBB', 'CCC',
+                'XAA2', 'XBB-XCC2', 'XBB_XCC2', 'XAB2', 'XAC2', 'XBC2', 'XBB2', 'XCC2', 'CAA2', 'CBB2', 'CCC2',
+                'XAA3', 'XBB-XCC3', 'XBB_XCC3', 'XAB3', 'XAC3', 'XBC3', 'XBB3', 'XCC3', 'CAA3', 'CBB3', 'CCC3',
+                'XAA4', 'XBB-XCC4', 'XBB_XCC4', 'XAB4', 'XAC4', 'XBC4', 'XBB4', 'XCC4', 'CAA4', 'CBB4', 'CCC4',
+                'XAA5', 'XBB-XCC5', 'XBB_XCC5', 'XAB5', 'XAC5', 'XBC5', 'XBB5', 'XCC5', 'CAA5', 'CBB5', 'CCC5',
+                'XAA_P', 'XAA_M', 'XBB-XCC_P', 'XBB-XCC_M', 'XBB_XCC_P', 'XBB_XCC_M', 'XAB_P', 'XAB_M', 'XAC_P', 'XAC_M', 'XBC_P', 'XBC_M',
+                'EAA', 'EBB', 'ECC', 'EAB', 'EBC', 'EAC', 'CAA_P', 'CAA_M', 'CBB_P', 'CBB_M', 'CCC_P', 'CCC_M',
+                'DAA', 'DBB-DCC', 'DBB_DCC', 'AF', 'TAA', 'TBB-TCC', 'TBB_TCC', 'TBB', 'TCC',
+                'AF2', 'TAA2', 'TBB-TCC2', 'TBB_TCC2', 'TBB2', 'TCC2', 'AF3', 'TAA3', 'TBB-TCC3', 'TBB_TCC3', 'TBB3', 'TCC3',
+                'AF4', 'TAA4', 'TBB-TCC4', 'TBB_TCC4', 'TBB4', 'AF5', 'TAA5', 'TBB-TCC5', 'TBB_TCC5', 'TBB5',
+                'TAB', 'TAB2', 'TAB3', 'TAB4', 'TAB5', 'F0', 'V3', 'DELTA', 'EPSILON'
+            ]:
+                try:
+                    val_str = parts[1].replace('∓', '-').replace('±', '+').replace('\u2013', '-').replace('\u2014', '-').replace('\u2212', '-')
+                    val = float(val_str)
+                    flag = 0
+                    if len(parts) > 2: flag = int(float(parts[2]))
+                    if P.FORMAT == 'SR':
+                        if key in _SR_NAME_TO_INDEX:
+                            sr_idx = _SR_NAME_TO_INDEX[key]
+                            SR_STATE.PAR[sr_idx] = val
+                            if flag == 2:
+                                SR_STATE.NFVAR += 1
+                                SR_STATE.NIND[SR_STATE.NFVAR] = sr_idx
+                                SR_STATE.SPAR[sr_idx] = key.ljust(4)[:4]
+                            display_name = SR_STATE.SPAR[sr_idx].strip()
+                            Run.VARY.append((display_name, val, flag))
+                            if sr_idx == 1: P.A = val
+                            elif sr_idx == 2: P.B = val
+                            elif sr_idx == 3: P.C = val
+                            elif sr_idx == 4: P.DJ = val
+                            elif sr_idx == 5: P.DJK = val
+                            elif sr_idx == 6: P.DK = val
+                            elif sr_idx == 7: P.dJ = val
+                            elif sr_idx == 8: P.dK = val
+                            elif sr_idx == 16: P.Eaa = val
+                            elif sr_idx == 17: P.Ebb = val
+                            elif sr_idx == 18: P.Ecc = val
+                            elif sr_idx == 19: P.Eab = val
+                            elif sr_idx == 26: P.AF = val
+                            elif sr_idx == 27: P.TAA = val
+                            elif sr_idx == 28: P.TBB_TCC = 0.0
+                            elif sr_idx == 29: P.TAB = val
+                            elif sr_idx == 30: P.Caa = val
+                            elif sr_idx == 31: P.Cbb = val
+                            elif sr_idx == 32: P.Ccc = val
+                            elif sr_idx == 33: P.Xaa = val
+                            elif sr_idx == 34: P.Xbb_Xcc = 0.0
+                            elif sr_idx == 35: P.Xab = val
+                            elif sr_idx == 43: P.Xaa2 = val
+                            elif sr_idx == 44: pass
+                            elif sr_idx == 45: P.Xab2 = val
+                            elif sr_idx == 37: P.TAA2 = val
+                            elif sr_idx == 38: pass
+                            elif sr_idx == 39: P.TAB2 = val
+                            elif sr_idx == 40: P.Caa2 = val
+                            elif sr_idx == 41: P.Cbb2 = val
+                            elif sr_idx == 42: P.Ccc2 = val
+                            elif sr_idx == 47: P.TAA3 = val
+                            elif sr_idx == 48: pass
+                            elif sr_idx == 49: P.TAB3 = val
+                            elif sr_idx == 50: P.Caa3 = val
+                            elif sr_idx == 51: P.Cbb3 = val
+                            elif sr_idx == 52: P.Ccc3 = val
+                            elif sr_idx == 53: P.Xaa3 = val
+                            elif sr_idx == 54: pass
+                            elif sr_idx == 55: P.Xab3 = val
+                    else:
+                        attr = key
+                        if key == 'DELTAJ': attr = 'dJ'
+                        elif key == 'DELTAK': attr = 'dK'
+                        elif key == 'D1': attr = 'd1'
+                        elif key == 'D2': attr = 'd2'
+                        elif key in ['XBB-XCC', 'XBB_XCC']: attr = 'Xbb_Xcc'
+                        elif key == 'XAA': attr = 'Xaa'
+                        elif key == 'XAB': attr = 'Xab'
+                        elif key == 'XAC': attr = 'Xac'
+                        elif key == 'XBC': attr = 'Xbc'
+                        elif key in ['XBB-XCC2', 'XBB_XCC2']: attr = 'Xbb_Xcc2'
+                        elif key == 'XAA2': attr = 'Xaa2'
+                        elif key == 'XAB2': attr = 'Xab2'
+                        elif key == 'XAC2': attr = 'Xac2'
+                        elif key == 'XBC2': attr = 'Xbc2'
+                        elif key in ['XBB-XCC3', 'XBB_XCC3']: attr = 'Xbb_Xcc3'
+                        elif key == 'XAA3': attr = 'Xaa3'
+                        elif key == 'XAB3': attr = 'Xab3'
+                        elif key == 'XAC3': attr = 'Xac3'
+                        elif key == 'XBC3': attr = 'Xbc3'
+                        elif key in ['XBB-XCC4', 'XBB_XCC4']: attr = 'Xbb_Xcc4'
+                        elif key == 'XAA4': attr = 'Xaa4'
+                        elif key == 'XAB4': attr = 'Xab4'
+                        elif key == 'XAC4': attr = 'Xac4'
+                        elif key == 'XBC4': attr = 'Xbc4'
+                        elif key in ['XBB-XCC5', 'XBB_XCC5']: attr = 'Xbb_Xcc5'
+                        elif key == 'XAA5': attr = 'Xaa5'
+                        elif key == 'XAB5': attr = 'Xab5'
+                        elif key == 'XAC5': attr = 'Xac5'
+                        elif key == 'XBC5': attr = 'Xbc5'
+                        elif key in ['TBB-TCC', 'TBB_TCC']: attr = 'TBB_TCC'
+                        elif key in ['TBB-TCC2', 'TBB_TCC2']: attr = 'TBB_TCC2'
+                        elif key in ['TBB-TCC3', 'TBB_TCC3']: attr = 'TBB_TCC3'
+                        elif key in ['TBB-TCC4', 'TBB_TCC4']: attr = 'TBB_TCC4'
+                        elif key in ['TBB-TCC5', 'TBB_TCC5']: attr = 'TBB_TCC5'
+                        elif key == 'EAA': attr = 'Eaa'
+                        elif key == 'EBB': attr = 'Ebb'
+                        elif key == 'ECC': attr = 'Ecc'
+                        elif key == 'EAB': attr = 'Eab'
+                        elif key == 'CAA': attr = 'Caa'
+                        elif key == 'CBB': attr = 'Cbb'
+                        elif key == 'CCC': attr = 'Ccc'
+                        elif key == 'CAA2': attr = 'Caa2'
+                        elif key == 'CBB2': attr = 'Cbb2'
+                        elif key == 'CCC2': attr = 'Ccc2'
+                        elif key == 'CAA3': attr = 'Caa3'
+                        elif key == 'CBB3': attr = 'Cbb3'
+                        elif key == 'CCC3': attr = 'Ccc3'
+                        elif key == 'CAA4': attr = 'Caa4'
+                        elif key == 'CBB4': attr = 'Cbb4'
+                        elif key == 'CCC4': attr = 'Ccc4'
+                        elif key == 'CAA5': attr = 'Caa5'
+                        elif key == 'CBB5': attr = 'Cbb5'
+                        elif key == 'CCC5': attr = 'Ccc5'
+                        elif key == 'DAA': attr = 'Daa'
+                        elif key in ['DBB-DCC', 'DBB_DCC']: attr = 'Dbb_Dcc'
+                        elif key == 'XAA_P': attr = 'Xaa_p'
+                        elif key == 'XAA_M': attr = 'Xaa_m'
+                        elif key in ['XBB-XCC_P', 'XBB_XCC_P']: attr = 'Xbb_Xcc_p'
+                        elif key in ['XBB-XCC_M', 'XBB_XCC_M']: attr = 'Xbb_Xcc_m'
+                        elif key == 'XAB_P': attr = 'Xab_p'
+                        elif key == 'XAB_M': attr = 'Xab_m'
+                        elif key == 'XAC_P': attr = 'Xac_p'
+                        elif key == 'XAC_M': attr = 'Xac_m'
+                        elif key == 'XBC_P': attr = 'Xbc_p'
+                        elif key == 'XBC_M': attr = 'Xbc_m'
+                        elif key == 'CAA_P': attr = 'Caa_p'
+                        elif key == 'CAA_M': attr = 'Caa_m'
+                        elif key == 'CBB_P': attr = 'Cbb_p'
+                        elif key == 'CBB_M': attr = 'Cbb_m'
+                        elif key == 'CCC_P': attr = 'Ccc_p'
+                        elif key == 'CCC_M': attr = 'Ccc_m'
+                        if attr == 'TBB': attr = 'TBB_TCC'; val = 2.0 * val + getattr(P, 'TAA', 0.0)
+                        elif attr == 'TBB2': attr = 'TBB_TCC2'; val = 2.0 * val + getattr(P, 'TAA2', 0.0)
+                        elif attr == 'TBB3': attr = 'TBB_TCC3'; val = 2.0 * val + getattr(P, 'TAA3', 0.0)
+                        elif attr == 'XBB': attr = 'Xbb_Xcc'; val = 2.0 * val + getattr(P, 'Xaa', 0.0)
+                        elif attr == 'XBB2': attr = 'Xbb_Xcc2'; val = 2.0 * val + getattr(P, 'Xaa2', 0.0)
+                        elif attr == 'XBB3': attr = 'Xbb_Xcc3'; val = 2.0 * val + getattr(P, 'Xaa3', 0.0)
+                        elif attr == 'CBB':
+                            attr = 'Cbb'
+                            P.Ccc = -getattr(P, 'Caa', 0.0) - val
+                        elif attr == 'CBB2':
+                            attr = 'Cbb2'
+                            P.Ccc2 = -getattr(P, 'Caa2', 0.0) - val
+                        elif attr == 'CBB3':
+                            attr = 'Cbb3'
+                            P.Ccc3 = -getattr(P, 'Caa3', 0.0) - val
+                        if hasattr(P, attr):
+                            setattr(P, attr, val)
+                        Run.VARY.append((attr, val, flag))
+                except: pass
+        idx += 1
+    Run.INIT_A = P.A
+    Run.INIT_B = P.B
+    Run.INIT_C = P.C
+    for attr, val, flag in Run.VARY:
+        if hasattr(Run, f"INIT_{attr}"): setattr(Run, f"INIT_{attr}", getattr(P, attr))
+    SR_STATE.DUMP = P.DUMP
+    if P.FORMAT == 'SR':
+        sv = P.SPINS if len(P.SPINS) >= 1 else [0.5]
+        SR_STATE.DI1 = sv[0] if len(sv) > 0 else 0.0
+        SR_STATE.DI2 = sv[1] if len(sv) > 1 else 0.0
+        SR_STATE.DI3 = sv[2] if len(sv) > 2 else 0.0
+        if 'S' in P.REDUCTION.upper(): SR_STATE.IFAVE = 1
+        SR_STATE.MXBLK = int(16.0 * (SR_STATE.DI1 + 0.5) * (SR_STATE.DI2 + 0.5) * (SR_STATE.DI3 + 0.5))
+        if not Run.MANIFOLDS:
+            Run.MANIFOLDS = [(SR_STATE.DI1, SR_STATE.DI2, SR_STATE.DI3)]
+    if trans_start != -1:
+        num_nuc_spins = len([s for s in P.SPINS if s > 1e-5])
+        for line in lines[trans_start + 1:]:
+            p = line.split()
+            if len(p) < 8: continue
+            try:
+                if P.FORMAT in ['SR', '3SPIN']:
+                    if num_nuc_spins == 5 and len(p) >= 20:
+                        l = Line(int(p[0]), int(p[1]), int(p[2]), int(p[9]), int(p[10]), int(p[11]), float(p[18]), 1.0, float(p[19]),
+                                 J1=float(p[3]), F1_1=float(p[4]), F1_2=float(p[5]), F1_3=float(p[6]), F1_4=float(p[7]), F1=float(p[8]),
+                                 J2=float(p[12]), F2_1=float(p[13]), F2_2=float(p[14]), F2_3=float(p[15]), F2_4=float(p[16]), F2=float(p[17]))
+                    elif num_nuc_spins == 4 and len(p) >= 18:
+                        l = Line(int(p[0]), int(p[1]), int(p[2]), int(p[8]), int(p[9]), int(p[10]), float(p[16]), 1.0, float(p[17]),
+                                 J1=float(p[3]), F1_1=float(p[4]), F1_2=float(p[5]), F1_3=float(p[6]), F1=float(p[7]),
+                                 J2=float(p[11]), F2_1=float(p[12]), F2_2=float(p[13]), F2_3=float(p[14]), F2=float(p[15]))
+                    elif num_nuc_spins == 3 and len(p) >= 16:
+                        l = Line(int(p[0]), int(p[1]), int(p[2]), int(p[7]), int(p[8]), int(p[9]), float(p[14]), 1.0, float(p[15]),
+                                 J1=float(p[3]), F1_1=float(p[4]), F1_2=float(p[5]), F1=float(p[6]),
+                                 J2=float(p[10]), F2_1=float(p[11]), F2_2=float(p[12]), F2=float(p[13]))
+                    elif num_nuc_spins == 2 and len(p) >= 14:
+                        l = Line(int(p[0]), int(p[1]), int(p[2]), int(p[6]), int(p[7]), int(p[8]), float(p[12]), 1.0, float(p[13]),
+                                 J1=float(p[3]), F1_1=float(p[4]), F1=float(p[5]),
+                                 J2=float(p[9]), F2_1=float(p[10]), F2=float(p[11]))
+                    elif num_nuc_spins <= 1 and len(p) >= 12:
+                        l = Line(int(p[0]), int(p[1]), int(p[2]), int(p[5]), int(p[6]), int(p[7]), float(p[10]), 1.0, float(p[11]),
+                                 J1=float(p[3]), F1=float(p[4]), J2=float(p[8]), F2=float(p[9]))
+                    else: continue
+                else:
+                    if num_nuc_spins >= 2 and len(p) >= 12:
+                        l = Line(int(p[0]), int(p[1]), int(p[2]), int(p[5]), int(p[6]), int(p[7]), float(p[10]), 1.0, float(p[11]),
+                                 I1=float(p[3]), F1=float(p[4]), I2=float(p[8]), F2=float(p[9]))
+                        if len(p) >= 13: l.Sym = int(float(p[12]))
+                    elif num_nuc_spins == 1 and len(p) >= 10:
+                        l = Line(int(p[0]), int(p[1]), int(p[2]), int(p[4]), int(p[5]), int(p[6]), float(p[8]), 1.0, float(p[9]),
+                                 F1=float(p[3]), F2=float(p[7]))
+                        if len(p) >= 11: l.Sym = int(float(p[10]))
+                    elif len(p) >= 8:
+                        l = Line(int(p[0]), int(p[1]), int(p[2]), int(p[3]), int(p[4]), int(p[5]), float(p[6]), 1.0, float(p[7]))
+                        if len(p) >= 9: l.Sym = int(float(p[8]))
+                    else: continue
+                l.weight = 1.0 / (l.error**2) if l.error > 1e-9 else 0.0
+                Run.LINES.append(l)
+            except: continue
+
+    #  2-spin SRR label convention (total I vs intermediate F1)
+    if P.FORMAT != 'SR' and len([s for s in P.SPINS if s > 1e-5]) == 2 and Run.LINES:
+        cols = [ln.I1 for ln in Run.LINES if ln.I1 is not None]
+        if cols and any(abs(c - round(c)) > 0.1 for c in cols):
+            SRR_TWO_SPIN_LABEL = 'F1'   # half-integer entries -> intermediate F1
+        else:
+            SRR_TWO_SPIN_LABEL = 'I'    # integer entries -> total nuclear spin
+
+# ===================================================================
+# 4. Pure Rotational Matrix Builders 
+# ===================================================================
+def build_matrices(J):
+    dim = int(2 * J + 1)
+    K_vals = np.arange(-J, J + 1)
+    Jz = np.diag(K_vals)
+    Jp = np.zeros((dim, dim), dtype=complex)
+    Jm = np.zeros((dim, dim), dtype=complex)
+    for i, K in enumerate(K_vals):
+        if i + 1 < dim: Jp[i + 1, i] = math.sqrt((J - K) * (J + K + 1))
+        if i - 1 >= 0:  Jm[i - 1, i] = math.sqrt((J + K) * (J - K + 1))
+    Jx = 0.5 * (Jp + Jm)
+    Jy = -0.5j * (Jp - Jm)
+    return Jx, Jy, Jz, K_vals
+
+def build_rot_hamiltonian(J):
+    Jx, Jy, Jz, K_vals = build_matrices(J)
+    if getattr(P, 'REP', 'IIIr') == 'IIIr': Ja, Jb, Jc = Jx, Jy, Jz
+    else: Ja, Jb, Jc = Jz, Jx, Jy
+    Ja2 = Ja @ Ja
+    Jb2 = Jb @ Jb
+    Jc2 = Jc @ Jc
+    J2 = Ja2 + Jb2 + Jc2
+    H_rot = P.A * (Ja2) + P.B * (Jb2) + P.C * (Jc2)
+    if getattr(P, 'REDUCTION', 'A') == 'A':
+        H_rot += -P.DJ * (J2 @ J2) - P.DJK * (J2 @ (Jz @ Jz)) - P.DK * (Jz @ Jz @ Jz @ Jz)
+        if abs(getattr(P, 'dJ', 0.0)) > 1e-20: H_rot += -2.0 * P.dJ * (J2 @ (Jx @ Jx - Jy @ Jy))
+        if abs(getattr(P, 'dK', 0.0)) > 1e-20:
+            diff2 = Jx @ Jx - Jy @ Jy
+            H_rot += -P.dK * (Jz @ Jz @ diff2 + diff2 @ Jz @ Jz)
+        J6 = J2 @ J2 @ J2
+        J4z2 = (Jz @ Jz) @ (Jz @ Jz)
+        J2Jz2 = J2 @ (Jz @ Jz)
+        if abs(getattr(P, 'HJ', 0.0)) > 1e-30: H_rot += P.HJ * J6
+        if abs(getattr(P, 'HJK', 0.0)) > 1e-30: H_rot += P.HJK * (J2 @ J2 @ (Jz @ Jz))
+        if abs(getattr(P, 'HKJ', 0.0)) > 1e-30: H_rot += P.HKJ * (J2 @ (Jz @ Jz @ Jz @ Jz))
+        if abs(getattr(P, 'HK', 0.0)) > 1e-30: H_rot += P.HK * (Jz @ Jz @ Jz @ Jz @ Jz @ Jz)
+        if abs(getattr(P, 'hJ', 0.0)) > 1e-30:
+            Jx2_Jy2 = Jx @ Jx - Jy @ Jy
+            H_rot += -2.0 * P.hJ * (J2 @ J2 @ Jx2_Jy2)
+        if abs(getattr(P, 'hJK', 0.0)) > 1e-30:
+            Jx2_Jy2 = Jx @ Jx - Jy @ Jy
+            H_rot += -P.hJK * (J2 @ (Jz @ Jz @ Jx2_Jy2 + Jx2_Jy2 @ Jz @ Jz))
+        if abs(getattr(P, 'hK', 0.0)) > 1e-30:
+            Jx2_Jy2 = Jx @ Jx - Jy @ Jy
+            H_rot += -P.hK * (Jz @ Jz @ Jx2_Jy2 @ Jz @ Jz + Jx2_Jy2 @ Jz @ Jz @ Jz @ Jz) / 2.0
+        J8 = J6 @ J2
+        J6z2 = (Jz @ Jz @ Jz @ Jz) @ (Jz @ Jz)
+        J4z4 = (Jz @ Jz @ Jz @ Jz) @ (Jz @ Jz @ Jz @ Jz)
+        if abs(getattr(P, 'LJ', 0.0)) > 1e-30: H_rot += P.LJ * J8
+        if abs(getattr(P, 'LJK', 0.0)) > 1e-30: H_rot += P.LJK * (J6 @ (Jz @ Jz))
+        if abs(getattr(P, 'LKJ', 0.0)) > 1e-30: H_rot += P.LKJ * ((J2 @ J2) @ (Jz @ Jz @ Jz @ Jz))
+        if abs(getattr(P, 'LKJ2', 0.0)) > 1e-30: H_rot += P.LKJ2 * (J2 @ (Jz @ Jz @ Jz @ Jz @ Jz @ Jz))
+        if abs(getattr(P, 'LK', 0.0)) > 1e-30: H_rot += P.LK * J4z4
+        if abs(getattr(P, 'lJ', 0.0)) > 1e-30:
+            Jx2_Jy2 = Jx @ Jx - Jy @ Jy
+            H_rot += -2.0 * P.lJ * (J6 @ Jx2_Jy2)
+        if abs(getattr(P, 'lJK', 0.0)) > 1e-30:
+            Jx2_Jy2 = Jx @ Jx - Jy @ Jy
+            H_rot += -P.lJK * (J2 @ J2 @ (Jz @ Jz @ Jx2_Jy2 + Jx2_Jy2 @ Jz @ Jz))
+        if abs(getattr(P, 'lKJ', 0.0)) > 1e-30:
+            Jx2_Jy2 = Jx @ Jx - Jy @ Jy
+            H_rot += -P.lKJ * (J2 @ (Jz @ Jz @ Jz @ Jz @ Jx2_Jy2 + Jx2_Jy2 @ Jz @ Jz @ Jz @ Jz)) / 2.0
+        if abs(getattr(P, 'lK', 0.0)) > 1e-30:
+            Jx2_Jy2 = Jx @ Jx - Jy @ Jy
+            H_rot += -P.lK * (Jz @ Jz @ Jz @ Jz @ Jx2_Jy2 @ Jz @ Jz + Jx2_Jy2 @ Jz @ Jz @ Jz @ Jz @ Jz @ Jz) / 2.0
+    elif getattr(P, 'REDUCTION', 'A') == 'S':
+        H_rot += -P.DJ * (J2 @ J2) - P.DJK * (J2 @ (Jz @ Jz)) - P.DK * (Jz @ Jz @ Jz @ Jz)
+        Jp = Jx + 1j * Jy
+        Jm = Jx - 1j * Jy
+        Jp2 = Jp @ Jp
+        Jm2 = Jm @ Jm
+        if abs(getattr(P, 'd1', 0.0)) > 1e-20: H_rot += P.d1 * (J2 @ (Jp2 + Jm2))
+        if abs(getattr(P, 'd2', 0.0)) > 1e-20: H_rot += P.d2 * (Jp2 @ Jp2 + Jm2 @ Jm2)
+        J6 = J2 @ J2 @ J2
+        if abs(getattr(P, 'h1', 0.0)) > 1e-30: H_rot += P.h1 * (J2 @ J2 @ J2)
+        if abs(getattr(P, 'h2', 0.0)) > 1e-30: H_rot += P.h2 * (J2 @ J2 @ (Jp2 + Jm2))
+        if abs(getattr(P, 'h3', 0.0)) > 1e-30: H_rot += P.h3 * (Jp2 @ Jp2 @ Jp2 + Jm2 @ Jm2 @ Jm2) / 2.0
+        J8 = J2 @ J2 @ J2 @ J2
+        if abs(getattr(P, 'l1', 0.0)) > 1e-30: H_rot += P.l1 * J8
+        if abs(getattr(P, 'l2', 0.0)) > 1e-30: H_rot += P.l2 * (J2 @ J2 @ J2 @ (Jp2 + Jm2))
+        if abs(getattr(P, 'l3', 0.0)) > 1e-30: H_rot += P.l3 * (J2 @ J2 @ (Jp2 @ Jp2 + Jm2 @ Jm2)) / 2.0
+        if abs(getattr(P, 'l4', 0.0)) > 1e-30:
+            Jp4 = Jp2 @ Jp2
+            Jm4 = Jm2 @ Jm2
+            H_rot += P.l4 * (J2 @ (Jp4 + Jm4) + (Jp4 + Jm4) @ J2) / 2.0
+    return H_rot, K_vals
+
+def wang_diagonalize(H_rot, J):
+    dim = 2 * J + 1
+    U = np.zeros((dim, dim), dtype=complex)
+    U[J, 0] = 1.0
+    col = 1
+    for K in range(1, J + 1):
+        idx_pos = J + K
+        idx_neg = J - K
+        U[idx_pos, col] = 1.0 / math.sqrt(2.0)
+        U[idx_neg, col] = 1.0 / math.sqrt(2.0)
+        col += 1
+        U[idx_pos, col] = 1.0 / math.sqrt(2.0)
+        U[idx_neg, col] = -1.0 / math.sqrt(2.0)
+        col += 1
+    H_wang = np.real(U.conj().T @ H_rot @ U)
+    w, v_wang = np.linalg.eigh(H_wang)
+    v_full = U @ v_wang
+    return w, v_full
+
+def _f2(N, Kmin):
+    return math.sqrt(max(0.0, (N - Kmin) * (N - Kmin - 1) * (N + Kmin + 1) * (N + Kmin + 2)))
+
+def _f4(N, Kmin):
+    return math.sqrt(max(0.0,
+                         (N - Kmin) * (N - Kmin - 1) * (N - Kmin - 2) * (N - Kmin - 3) *
+                         (N + Kmin + 1) * (N + Kmin + 2) * (N + Kmin + 3) * (N + Kmin + 4)))
+
+def _f6(N, Kmin):
+    return math.sqrt(max(0.0,
+                         (N - Kmin) * (N - Kmin - 1) * (N - Kmin - 2) * (N - Kmin - 3) * (N - Kmin - 4) * (N - Kmin - 5) *
+                         (N + Kmin + 1) * (N + Kmin + 2) * (N + Kmin + 3) * (N + Kmin + 4) * (N + Kmin + 5) * (N + Kmin + 6)))
+
+def get_asym_top_rot(K1, K2, N):
+    if N < 0: return 0.0
+    val = 0.0
+    dK = abs(K1 - K2)
+    if K1 == K2:
+        K = K1
+        Nnp1 = N * (N + 1)
+        K2v = K * K
+        K4v = K2v * K2v
+        K6v = K4v * K2v
+        K8v = K6v * K2v
+        Nnp1_2 = Nnp1 * Nnp1
+        Nnp1_3 = Nnp1_2 * Nnp1
+        Nnp1_4 = Nnp1_3 * Nnp1
+        val += P.A * K2v + 0.5 * (P.B + P.C) * (Nnp1 - K2v)
+        if getattr(P, 'REDUCTION', 'A') in ['A', 'S']:
+            val -= P.DJ * Nnp1_2
+            val -= P.DJK * Nnp1 * K2v
+            val -= P.DK * K4v
+        if getattr(P, 'REDUCTION', 'A') == 'A':
+            val += getattr(P, 'HJ', 0.0) * Nnp1_3
+            val += getattr(P, 'HJK', 0.0) * Nnp1_2 * K2v
+            val += getattr(P, 'HKJ', 0.0) * Nnp1 * K4v
+            val += getattr(P, 'HK', 0.0) * K6v
+        elif getattr(P, 'REDUCTION', 'A') == 'S':
+            val += getattr(P, 'h1', 0.0) * Nnp1_3
+        if getattr(P, 'REDUCTION', 'A') == 'A':
+            val += getattr(P, 'LJ', 0.0) * Nnp1_4
+            val += getattr(P, 'LJK', 0.0) * Nnp1_3 * K2v
+            val += getattr(P, 'LKJ', 0.0) * Nnp1_2 * K4v
+            val += getattr(P, 'LKJ2', 0.0) * Nnp1 * K6v
+            val += getattr(P, 'LK', 0.0) * K8v
+        elif getattr(P, 'REDUCTION', 'A') == 'S':
+            val += getattr(P, 'l1', 0.0) * Nnp1_4
+    elif dK == 2:
+        Kmin = min(K1, K2)
+        f_n_k = _f2(N, Kmin)
+        Nnp1 = N * (N + 1)
+        K1_2 = K1 * K1
+        K2_2 = K2 * K2
+        K1_4 = K1_2 * K1_2
+        K2_4 = K2_2 * K2_2
+        K1_6 = K1_4 * K1_2
+        K2_6 = K2_4 * K2_2
+        K1_K2_avg_2 = (K1_2 + K2_2) / 2.0
+        K1_K2_avg_4 = (K1_4 + K2_4) / 2.0
+        K1_K2_avg_6 = (K1_6 + K2_6) / 2.0
+        if getattr(P, 'REDUCTION', 'A') == 'A':
+            val += 0.25 * (P.B - P.C) * f_n_k
+            val -= (getattr(P, 'dJ', 0.0) * Nnp1 + 0.5 * getattr(P, 'dK', 0.0) * (K1_2 + K2_2)) * f_n_k
+        elif getattr(P, 'REDUCTION', 'A') == 'S':
+            val += 0.25 * (P.B - P.C) * f_n_k
+            val += getattr(P, 'd1', 0.0) * Nnp1 * f_n_k
+        if getattr(P, 'REDUCTION', 'A') == 'A':
+            val += (getattr(P, 'hJ', 0.0) * Nnp1 * Nnp1 +
+                    getattr(P, 'hJK', 0.0) * Nnp1 * K1_K2_avg_2 +
+                    getattr(P, 'hK', 0.0) * K1_K2_avg_4) * f_n_k
+        elif getattr(P, 'REDUCTION', 'A') == 'S':
+            val += (getattr(P, 'h2', 0.0) * Nnp1 +
+                    getattr(P, 'h3', 0.0) * K1_K2_avg_2) * f_n_k
+        if getattr(P, 'REDUCTION', 'A') == 'A':
+            val += (getattr(P, 'lJ', 0.0) * Nnp1 * Nnp1 * Nnp1 +
+                    getattr(P, 'lJK', 0.0) * Nnp1 * Nnp1 * K1_K2_avg_2 +
+                    getattr(P, 'lKJ', 0.0) * Nnp1 * K1_K2_avg_4 +
+                    getattr(P, 'lK', 0.0) * K1_K2_avg_6) * f_n_k
+        elif getattr(P, 'REDUCTION', 'A') == 'S':
+            val += (getattr(P, 'l2', 0.0) * Nnp1 * Nnp1 +
+                    getattr(P, 'l3', 0.0) * Nnp1 * K1_K2_avg_2 +
+                    getattr(P, 'l4', 0.0) * K1_K2_avg_4) * f_n_k
+    elif dK == 4 and getattr(P, 'REDUCTION', 'A') == 'S':
+        Kmin = min(K1, K2)
+        f_4_nk = _f4(N, Kmin)
+        Nnp1 = N * (N + 1)
+        K1_2 = K1 * K1
+        K2_2 = K2 * K2
+        K1_K2_avg_2 = (K1_2 + K2_2) / 2.0
+        val += getattr(P, 'd2', 0.0) * f_4_nk
+        val += getattr(P, 'h3', 0.0) * Nnp1 * f_4_nk
+        val += (getattr(P, 'l3', 0.0) * Nnp1 * Nnp1 +
+                getattr(P, 'l4', 0.0) * Nnp1 * K1_K2_avg_2) * f_4_nk
+    elif dK == 4 and getattr(P, 'REDUCTION', 'A') == 'A':
+        pass
+    elif dK == 6 and getattr(P, 'REDUCTION', 'A') == 'S':
+        Kmin = min(K1, K2)
+        f_6_nk = _f6(N, Kmin)
+        Nnp1 = N * (N + 1)
+        val += getattr(P, 'l4', 0.0) * Nnp1 * Nnp1 * f_6_nk
+    return val
+
+# ===================================================================
+# 5.hyperfine stuff
+# ===================================================================
+def uncouple_operator(j1, j1_prime, j2, j3, j3_prime, k):
+    w6j = wigner6j(j3, j3_prime, k, j1_prime, j1, j2)
+    if abs(w6j) < 1e-12: return 0.0
+    phase_power = int(round(j1 + j2 + j3_prime + k))
+    phase = 1.0 if phase_power % 2 == 0 else -1.0
+    norm = math.sqrt((2 * j3 + 1) * (2 * j3_prime + 1))
+    return phase * norm * w6j
+
+def calc_spatial_quadrupole_rme(n1, n2, k1, k2, xaa, xbb_xcc, xab=0.0, xac=0.0, xbc=0.0):
+    if abs(n1 - n2) > 2: return 0.0
+    phase = 1.0 if (int(round(n1 - k1)) % 2 == 0) else -1.0
+    prefac = math.sqrt((2.0 * n1 + 1.0) * (2.0 * n2 + 1.0))
+    q = k1 - k2
+    if abs(q) > 2: return 0.0
+    w3j = wigner3j(n1, 2.0, n2, -k1, q, k2)
+    if abs(w3j) < 1e-12: return 0.0
+    if getattr(P, 'REP', 'Ir') == 'IIIr':
+        chi_zz = -0.5 * xaa - 0.5 * xbb_xcc
+        chi_xx_yy = xaa - (-0.5 * xaa + 0.5 * xbb_xcc)
+        chi_xz = xac
+        chi_yz = xbc
+        chi_xy = xab
+    else:
+        chi_zz = xaa
+        chi_xx_yy = xbb_xcc
+        chi_xz = xab
+        chi_yz = xac
+        chi_xy = xbc
+    if q == 0: T_q = 0.5 * chi_zz
+    elif q == 1: T_q = -(chi_xz + 1j * chi_yz) / math.sqrt(6.0)
+    elif q == -1: T_q = (chi_xz - 1j * chi_yz) / math.sqrt(6.0)
+    elif q == 2: T_q = (chi_xx_yy + 2j * chi_xy) / math.sqrt(24.0)
+    elif q == -2: T_q = (chi_xx_yy - 2j * chi_xy) / math.sqrt(24.0)
+    else: return 0.0
+    return phase * prefac * w3j * T_q
+
+def calc_spatial_spin_rotation_rme(n1, n2, k1, k2, Caa, Cbb, Ccc):
+    if n1 != n2: return 0.0
+    J = n1
+    dK = int(round(k1 - k2))
+    if dK == 0: return float(k1)
+    elif abs(dK) == 1:
+        if dK == 1: return -0.5 * math.sqrt((J + k2) * (J - k2 + 1.0))
+        else: return 0.5 * math.sqrt((J - k2) * (J + k2 + 1.0))
+    elif abs(dK) == 2:
+        if dK == 2: return 0.25 * math.sqrt(max(0.0, (J - k2) * (J - k2 - 1.0) * (J + k2 + 1.0) * (J + k2 + 2.0)))
+        else: return 0.25 * math.sqrt(max(0.0, (J + k2) * (J + k2 - 1.0) * (J - k2 + 1.0) * (J - k2 + 2.0)))
+    return 0.0
+
+def calc_J_V1_J(N1, K1, J1, N2, K2, J2, S, aF, Taa, Tbb_Tcc, Tab=0.0, Tac=0.0, Tbc=0.0):
+    fermi_val = 0.0
+    if N1 == N2 and K1 == K2:
+        w6j = wigner6j(S, J1, N1, J2, S, 1.0)
+        if abs(w6j) > 1e-12:
+            fermi_val = aF * ((-1)**(int(round(N1 + S + J2)) + 1)) * \
+                math.sqrt((2.0 * J1 + 1.0) * (2.0 * J2 + 1.0)) * w6j * math.sqrt(S * (S + 1.0) * (2.0 * S + 1.0))
+    dipole_val = 0.0
+    if abs(N1 - N2) <= 2:
+        q = K1 - K2
+        if abs(q) > 2: return fermi_val
+        w3j = wigner3j(N1, 2.0, N2, -K1, q, K2)
+        if abs(w3j) < 1e-12: return fermi_val
+        if getattr(P, 'REP', 'Ir') == 'IIIr':
+            chi_zz = -0.5 * Taa - 0.5 * Tbb_Tcc
+            chi_xx_yy = Taa - (-0.5 * Taa + 0.5 * Tbb_Tcc)
+            chi_xz = Tac
+            chi_yz = Tbc
+            chi_xy = Tab
+        else:
+            chi_zz = Taa
+            chi_xx_yy = Tbb_Tcc
+            chi_xz = Tab
+            chi_yz = Tac
+            chi_xy = Tbc
+        if q == 0: T_q = math.sqrt(1.5) * chi_zz
+        elif q == 1: T_q = -(chi_xz + 1j * chi_yz)
+        elif q == -1: T_q = (chi_xz - 1j * chi_yz)
+        elif q == 2: T_q = 0.5 * (chi_xx_yy + 2j * chi_xy)
+        elif q == -2: T_q = 0.5 * (chi_xx_yy - 2j * chi_xy)
+        phase_N = 1.0 if (int(round(N1 - K1)) % 2 == 0) else -1.0
+        prefac_N = math.sqrt((2.0 * N1 + 1.0) * (2.0 * N2 + 1.0))
+        red_T2 = phase_N * prefac_N * w3j * T_q
+        if abs(red_T2) > 1e-12:
+            w9j = wigner9j(N1, S, J1, N2, S, J2, 2.0, 1.0, 1.0)
+            if abs(w9j) > 1e-12:
+                dipole_val = math.sqrt(30.0) * math.sqrt((2.0 * J1 + 1.0) * (2.0 * J2 + 1.0)) * w9j * \
+                    red_T2 * math.sqrt(S * (S + 1.0) * (2.0 * S + 1.0))
+    return fermi_val + dipole_val
+
+@functools.lru_cache(maxsize=None)
+def get_quadrupole_geometric_matrices(j1, j2):
+    dim1 = 2 * j1 + 1
+    dim2 = 2 * j2 + 1
+    M_geom = {q: np.zeros((dim1, dim2), dtype=float) for q in [0, 1, -1, 2, -2]}
+    sqrt_j1_j2 = math.sqrt((2 * j2 + 1) * (2 * j1 + 1))
+    for idx1, k1 in enumerate(range(-j1, j1 + 1)):
+        for idx2, k2 in enumerate(range(-j2, j2 + 1)):
+            q = k1 - k2
+            if abs(q) > 2: continue
+            tj = wigner3j(j1, 2.0, j2, -k1, q, k2)
+            if abs(tj) < 1e-12: continue
+            sign_K = 1 if int(round(j1 - k1)) % 2 == 0 else -1
+            M_geom[q][idx1, idx2] = 0.5 * sqrt_j1_j2 * sign_K * tj
+    return M_geom
+
+def build_quadrupole_block(j1, j2, I_a, I_b, F):
+    dim1 = 2 * j1 + 1
+    dim2 = 2 * j2 + 1
+    HQ = np.zeros((dim1, dim2), dtype=complex)
+    if len(P.SPINS) == 0: return HQ
+    I1 = P.SPINS[0]
+    I2 = P.SPINS[1] if len(P.SPINS) > 1 else 0.0
+    def get_T_dict(xaa, xbb_xcc, xab, xac, xbc):
+        xbb = -0.5 * xaa + 0.5 * xbb_xcc
+        xcc = -0.5 * xaa - 0.5 * xbb_xcc
+        if P.REP == 'IIIr':
+            chi_zz, chi_xx, chi_yy = xcc, xaa, xbb
+            chi_xz, chi_yz, chi_xy = xac, xbc, xab
+        else:
+            chi_zz, chi_xx, chi_yy = xaa, xbb, xcc
+            chi_xz, chi_yz, chi_xy = xab, xac, xbc
+        return {
+            0: 0.5 * chi_zz, 1: -(chi_xz + 1j * chi_yz) / math.sqrt(6.0), -1:  (chi_xz - 1j * chi_yz) / math.sqrt(6.0),
+            2:  (chi_xx - chi_yy + 2j * chi_xy) / math.sqrt(24.0), -2:  (chi_xx - chi_yy - 2j * chi_xy) / math.sqrt(24.0)
+        }
+    M_geom = get_quadrupole_geometric_matrices(j1, j2)
+    sixj_F = wigner6j(j1, j2, 2.0, I_b, I_a, F)
+    if abs(sixj_F) < 1e-12: return HQ
+    if I1 >= 1.0 and (abs(P.Xaa) > 1e-9 or abs(P.Xbb_Xcc) > 1e-9):
+        norm1 = math.sqrt(((2 * I1 + 3) * (2 * I1 + 1) * (I1 + 1)) / (I1 * (2 * I1 - 1)))
+        if I2 > 0:
+            spin_factor = (-1.0)**(I1 + I2 + I_b + 2.0) * math.sqrt((2.0 * I_a + 1.0) * (2.0 * I_b + 1.0)) * \
+                wigner6j(I_a, 2.0, I_b, I1, I2, I1) * norm1
+        else:
+            spin_factor = norm1 if I_a == I_b else 0.0
+        prefactor1 = (-1.0)**(j1 + I_b + F) * sixj_F * spin_factor
+        if abs(prefactor1) > 1e-12:
+            T1 = get_T_dict(P.Xaa, P.Xbb_Xcc, P.Xab, P.Xac, P.Xbc)
+            for q in [0, 1, -1, 2, -2]:
+                if abs(T1[q]) > 1e-12: HQ += M_geom[q] * (T1[q] * prefactor1)
+    if I2 >= 1.0 and (abs(P.Xaa2) > 1e-9 or abs(P.Xbb_Xcc2) > 1e-9):
+        norm2 = math.sqrt(((2 * I2 + 3) * (2 * I2 + 1) * (I2 + 1)) / (I2 * (2 * I2 - 1)))
+        spin_factor2 = (-1.0)**(I1 + I2 + I_a + 2.0) * math.sqrt((2.0 * I_a + 1.0) * (2.0 * I_b + 1.0)) * \
+            wigner6j(I_a, 2.0, I_b, I2, I1, I2) * norm2
+        prefactor2 = (-1.0)**(j1 + I_b + F) * sixj_F * spin_factor2
+        if abs(prefactor2) > 1e-12:
+            T2 = get_T_dict(P.Xaa2, P.Xbb_Xcc2, P.Xab2, P.Xac2, P.Xbc2)
+            for q in [0, 1, -1, 2, -2]:
+                if abs(T2[q]) > 1e-12: HQ += M_geom[q] * (T2[q] * prefactor2)
+    return HQ
+
+def build_spin_rotation_block(j1, j2, I_a, I_b, F):
+    dim1 = int(2 * j1 + 1)
+    dim2 = int(2 * j2 + 1)
+    matrix = np.zeros((dim1, dim2), dtype=complex)
+    if len(P.SPINS) == 0: return matrix
+    if abs(j1 - j2) > 1e-9 or abs(I_a - I_b) > 1e-9: return matrix
+    J = j1
+    I = I_a
+    if F < abs(J - I) - 1e-9 or F > J + I + 1e-9: return matrix
+    I1 = P.SPINS[0]
+    I2 = P.SPINS[1] if len(P.SPINS) > 1 else 0.0
+    rep = getattr(P, 'REP', 'Ir')
+    spins_to_handle = []
+    if abs(P.Caa) > 1e-12 or abs(P.Cbb) > 1e-12 or abs(P.Ccc) > 1e-12:
+        spins_to_handle.append((I1, P.Caa, P.Cbb, P.Ccc, 0))
+    if I2 > 1e-9 and (abs(getattr(P, 'Caa2', 0.0)) > 1e-12 or
+                      abs(getattr(P, 'Cbb2', 0.0)) > 1e-12 or
+                      abs(getattr(P, 'Ccc2', 0.0)) > 1e-12):
+        spins_to_handle.append((I2, getattr(P, 'Caa2', 0.0),
+                                getattr(P, 'Cbb2', 0.0),
+                                getattr(P, 'Ccc2', 0.0), 1))
+    for I_nuc, Caa_n, Cbb_n, Ccc_n, nuc_idx in spins_to_handle:
+        if I_nuc < 1e-9: continue
+        if I2 < 1e-9:
+            i_dot_j = 0.5 * (F * (F + 1.0) - J * (J + 1.0) - I * (I + 1.0))
+        else:
+            if I < 1e-9: continue
+            if nuc_idx == 0:
+                num = I1 * (I1 + 1.0) + I * (I + 1.0) - I2 * (I2 + 1.0)
+            else:
+                num = I2 * (I2 + 1.0) + I * (I + 1.0) - I1 * (I1 + 1.0)
+            i_dot_j = (0.5 * (F * (F + 1.0) - J * (J + 1.0) - I * (I + 1.0)) *
+                       num / (2.0 * I * (I + 1.0)))
+        if abs(i_dot_j) < 1e-12 or J < 1e-9: continue
+        c_factor = i_dot_j / (J * (J + 1.0))
+        for i in range(dim1):
+            K = float(i - j1)
+            if rep == 'IIIr':
+                diag_val = (Ccc_n * K**2 + (Caa_n + Cbb_n) / 2.0 * (J * (J + 1.0) - K**2))
+                off_coeff = (Caa_n - Cbb_n) / 4.0
+            else:
+                diag_val = (Caa_n * K**2 + (Cbb_n + Ccc_n) / 2.0 * (J * (J + 1.0) - K**2))
+                off_coeff = (Cbb_n - Ccc_n) / 4.0
+            matrix[i, i] += c_factor * diag_val
+            if abs(off_coeff) > 1e-12 and J > 0.5:
+                if i + 2 < dim1:
+                    f_val = math.sqrt(max(0.0, (J - K) * (J + K + 1.0) * (J - K - 1.0) * (J + K + 2.0)))
+                    val = c_factor * off_coeff * f_val
+                    matrix[i, i + 2] += val
+                    matrix[i + 2, i] += val
+    return matrix
+
+def build_spin_spin_block(j1, j2, I_a, I_b, F):
+    dim1 = int(2 * j1 + 1)
+    dim2 = int(2 * j2 + 1)
+    matrix = np.zeros((dim1, dim2), dtype=complex)
+    if len(P.SPINS) < 2: return matrix
+    I1 = P.SPINS[0]
+    I2 = P.SPINS[1]
+    if abs(P.Daa) < 1e-9 and abs(P.Dbb_Dcc) < 1e-9: return matrix
+    D2_0 = P.Daa * math.sqrt(3.0 / 2.0)
+    D2_2 = P.Dbb_Dcc / 2.0
+    rmel_1 = math.sqrt(I1 * (I1 + 1.0) * (2.0 * I1 + 1.0))
+    rmel_2 = math.sqrt(I2 * (I2 + 1.0) * (2.0 * I2 + 1.0))
+    nine_j_val = wigner9j(I1, I1, 1.0, I2, I2, 1.0, I_a, I_b, 2.0)
+    spin_factor = math.sqrt(5.0) * math.sqrt((2.0 * I_a + 1.0) * (2.0 * I_b + 1.0)) * nine_j_val * rmel_1 * rmel_2
+    space_factor = (-1.0)**(j1 + I_b + F) * wigner6j(j1, j2, 2.0, I_b, I_a, F)
+    total_prefactor = spin_factor * space_factor
+    if abs(total_prefactor) > 1e-12:
+        sqrt_j1_j2 = math.sqrt((2.0 * j1 + 1) * (2.0 * j2 + 1))
+        for i in range(dim1):
+            K = i - j1
+            for j in range(dim2):
+                K_prime = j - j2
+                if K == K_prime:
+                    term = D2_0 * wigner3j(j1, 2.0, j2, -K, 0, K_prime)
+                    matrix[i, j] += total_prefactor * term * sqrt_j1_j2
+                elif abs(K - K_prime) == 2:
+                    q = K - K_prime
+                    term = D2_2 * wigner3j(j1, 2.0, j2, -K, q, K_prime)
+                    matrix[i, j] += total_prefactor * term * sqrt_j1_j2
+    return matrix
+
+# ===================================================================
+# 6. 3spin mode *dont use because i messed up the code n it neeeds to be recleaned. (just a marker)
+# ===================================================================
+def generate_uncoupled_basis(N: float, F_tot: float) -> tuple:
+    basis = []
+    I1 = P.SPINS[0] if len(P.SPINS) > 0 else 0.0
+    I2 = P.SPINS[1] if len(P.SPINS) > 1 else 0.0
+    I3 = P.SPINS[2] if len(P.SPINS) > 2 else 0.0
+    I4 = P.SPINS[3] if len(P.SPINS) > 3 else 0.0
+    I5 = P.SPINS[4] if len(P.SPINS) > 4 else 0.0
+    for k_val in range(-int(N), int(N) + 1):
+        if P.FORMAT == '3SPIN':
+            if len(P.SPINS) == 3:
+                for F1 in np.arange(abs(N - I1), N + I1 + 1):
+                    for F2 in np.arange(abs(F1 - I2), F1 + I2 + 1):
+                        for F3 in np.arange(abs(F2 - I3), F2 + I3 + 1):
+                            if F_tot < 0 or F3 == F_tot:
+                                basis.append({'N': N, 'K': k_val, 'F1': F1, 'F2': F2, 'F3': F3, 'F5': F3})
+            elif len(P.SPINS) == 4:
+                for F1 in np.arange(abs(N - I1), N + I1 + 1):
+                    for F2 in np.arange(abs(F1 - I2), F1 + I2 + 1):
+                        for F3 in np.arange(abs(F2 - I3), F2 + I3 + 1):
+                            for F4 in np.arange(abs(F3 - I4), F3 + I4 + 1):
+                                if F_tot < 0 or F4 == F_tot:
+                                    basis.append({'N': N, 'K': k_val, 'F1': F1, 'F2': F2, 'F3': F3, 'F4': F4, 'F5': F4})
+            elif len(P.SPINS) == 5:
+                for F1 in np.arange(abs(N - I1), N + I1 + 1):
+                    for F2 in np.arange(abs(F1 - I2), F1 + I2 + 1):
+                        for F3 in np.arange(abs(F2 - I3), F2 + I3 + 1):
+                            for F4 in np.arange(abs(F3 - I4), F3 + I4 + 1):
+                                for F5 in np.arange(abs(F4 - I5), F4 + I5 + 1):
+                                    if F_tot < 0 or F5 == F_tot:
+                                        basis.append({'N': N, 'K': k_val, 'F1': F1, 'F2': F2, 'F3': F3, 'F4': F4, 'F5': F5})
+    return basis
+
+def get_nucleus_interaction_3spin(k_rank, n1, n2, spins, f_list, f_prime_list, nuc_idx, rme_s, rme_n):
+    res = rme_s * rme_n
+    current_j_in = n1
+    current_j_out = n2
+    for i in range(nuc_idx + 1):
+        I_val = spins[i]
+        F_in = f_list[i]
+        F_out = f_prime_list[i]
+        if i == nuc_idx:
+            w6j_f = wigner6j(current_j_in, F_in, I_val, F_out, current_j_out, k_rank)
+            if abs(w6j_f) < 1e-12: return 0.0
+            res *= ((-1)**(int(round(current_j_out + I_val + F_in + k_rank)))) * math.sqrt((2 * F_in + 1) * (2 * F_out + 1)) * w6j_f
+        else:
+            if F_in != F_out: return 0.0
+            w6j_f = wigner6j(current_j_in, F_in, I_val, F_out, current_j_out, k_rank)
+            if abs(w6j_f) < 1e-12: return 0.0
+            res *= ((-1)**(int(round(current_j_in + I_val + F_in + k_rank)))) * math.sqrt((2 * F_in + 1)) * w6j_f
+        current_j_in = F_in
+        current_j_out = F_out
+    return res
+
+def build_uncoupled_hamiltonian(basis):
+    dim = len(basis)
+    H_tot = np.zeros((dim, dim), dtype=complex)
+    I1 = P.SPINS[0] if len(P.SPINS) > 0 else 0.0
+    I2 = P.SPINS[1] if len(P.SPINS) > 1 else 0.0
+    I3 = P.SPINS[2] if len(P.SPINS) > 2 else 0.0
+    def I_mag(I_val): return math.sqrt(I_val * (I_val + 1.0) * (2 * I_val + 1.0)) if I_val > 0 else 0.0
+    for i in range(dim):
+        b1 = basis[i]
+        n1, j1, k1 = b1['N'], 0, b1.get('K', 0)
+        f1_1 = b1.get('F1', n1)
+        f2_1 = b1.get('F2', n1)
+        f3_1 = b1.get('F3', n1)
+        f_1 = b1.get('F5', b1.get('F3', b1.get('F2', b1.get('F1', n1))))
+        for j in range(dim):
+            b2 = basis[j]
+            n2, j2, k2 = b2['N'], 0, b2.get('K', 0)
+            f1_2 = b2.get('F1', n2)
+            f2_2 = b2.get('F2', n2)
+            f3_2 = b2.get('F3', n2)
+            f_2 = b2.get('F5', b2.get('F3', b2.get('F2', b2.get('F1', n2))))
+            if f_1 != f_2: continue
+            if f1_1 == f1_2 and f2_1 == f2_2 and f3_1 == f3_2 and n1 == n2:
+                H_tot[i, j] += get_asym_top_rot(k1, k2, n1)
+            if P.FORMAT == '3SPIN':
+                F_list_3 = [f1_1, f2_1, f3_1, f_1]
+                F_prime_list_3 = [f1_2, f2_2, f3_2, f_2]
+                if I1 > 0:
+                    if abs(P.Xaa) > 1e-9 or abs(P.Xbb_Xcc) > 1e-9 or abs(P.Xab) > 1e-9:
+                        rme_s_Q = calc_spatial_quadrupole_rme(n1, n2, k1, k2, P.Xaa, P.Xbb_Xcc, P.Xab, P.Xac, P.Xbc)
+                        rme_n_Q = math.sqrt(((2 * I1 + 3) * (2 * I1 + 1) * (I1 + 1)) / (I1 * (2 * I1 - 1))) if I1 >= 1.0 else 0.0
+                        H_tot[i, j] += get_nucleus_interaction_3spin(2, n1, n2, P.SPINS, F_list_3, F_prime_list_3, 0, rme_s_Q, rme_n_Q)
+                    if abs(P.Caa) > 1e-9 or abs(P.Cbb) > 1e-9 or abs(P.Ccc) > 1e-9:
+                        rme_s_NSR = calc_spatial_spin_rotation_rme(n1, n2, k1, k2, P.Caa, P.Cbb, P.Ccc)
+                        rme_n_NSR = I_mag(I1)
+                        H_tot[i, j] += get_nucleus_interaction_3spin(1, n1, n2, P.SPINS, F_list_3, F_prime_list_3, 0, rme_s_NSR, rme_n_NSR)
+                if I2 > 0:
+                    if abs(P.Xaa2) > 1e-9 or abs(P.Xbb_Xcc2) > 1e-9 or abs(P.Xab2) > 1e-9:
+                        rme_s_Q = calc_spatial_quadrupole_rme(n1, n2, k1, k2, P.Xaa2, P.Xbb_Xcc2, P.Xab2, P.Xac2, P.Xbc2)
+                        rme_n_Q = math.sqrt(((2 * I2 + 3) * (2 * I2 + 1) * (I2 + 1)) / (I2 * (2 * I2 - 1))) if I2 >= 1.0 else 0.0
+                        H_tot[i, j] += get_nucleus_interaction_3spin(2, n1, n2, P.SPINS, F_list_3, F_prime_list_3, 1, rme_s_Q, rme_n_Q)
+                    if abs(P.Caa2) > 1e-9 or abs(P.Cbb2) > 1e-9 or abs(P.Ccc2) > 1e-9:
+                        rme_s_NSR = calc_spatial_spin_rotation_rme(n1, n2, k1, k2, P.Caa2, P.Cbb2, P.Ccc2)
+                        rme_n_NSR = I_mag(I2)
+                        H_tot[i, j] += get_nucleus_interaction_3spin(1, n1, n2, P.SPINS, F_list_3, F_prime_list_3, 1, rme_s_NSR, rme_n_NSR)
+                if I3 > 0:
+                    if abs(P.Xaa3) > 1e-9 or abs(P.Xbb_Xcc3) > 1e-9 or abs(P.Xab3) > 1e-9:
+                        rme_s_Q = calc_spatial_quadrupole_rme(n1, n2, k1, k2, P.Xaa3, P.Xbb_Xcc3, P.Xab3, P.Xac3, P.Xbc3)
+                        rme_n_Q = math.sqrt(((2 * I3 + 3) * (2 * I3 + 1) * (I3 + 1)) / (I3 * (2 * I3 - 1))) if I3 >= 1.0 else 0.0
+                        H_tot[i, j] += get_nucleus_interaction_3spin(2, n1, n2, P.SPINS, F_list_3, F_prime_list_3, 2, rme_s_Q, rme_n_Q)
+                    if abs(P.Caa3) > 1e-9 or abs(P.Cbb3) > 1e-9 or abs(P.Ccc3) > 1e-9:
+                        rme_s_NSR = calc_spatial_spin_rotation_rme(n1, n2, k1, k2, P.Caa3, P.Cbb3, P.Ccc3)
+                        rme_n_NSR = I_mag(I3)
+                        H_tot[i, j] += get_nucleus_interaction_3spin(1, n1, n2, P.SPINS, F_list_3, F_prime_list_3, 2, rme_s_NSR, rme_n_NSR)
+    return H_tot
+
+# ===================================================================
+# 7. Energy lvls
+# ===================================================================
+def get_sequential_qn(J, I_total, F, I1, I2):
+    f1_probs = {}
+    min_f1 = max(abs(J - I1), abs(F - I2))
+    max_f1 = min(J + I1, F + I2)
+    for f1_test in np.arange(min_f1, max_f1 + 1.0, 1.0):
+        w6j = wigner6j(I1, I2, I_total, J, F, f1_test)
+        if abs(w6j) > 1e-12:
+            coeff = math.sqrt((2 * I_total + 1) * (2 * f1_test + 1)) * w6j
+            f1_probs[f1_test] = abs(coeff)**2
+    if f1_probs: return max(f1_probs, key=f1_probs.get)
+    return F
+
+def solve_energy_levels_srr(Jmax):
+    if abs(P.Xaa_p) > 1e-12 or abs(P.Xaa_m) > 1e-12:
+        P.Xaa = (P.Xaa_p - P.Xaa_m) / 2.0
+        P.Xaa2 = (P.Xaa_p + P.Xaa_m) / 2.0
+    if abs(P.Xbb_Xcc_p) > 1e-12 or abs(P.Xbb_Xcc_m) > 1e-12:
+        P.Xbb_Xcc = (P.Xbb_Xcc_p - P.Xbb_Xcc_m) / 2.0
+        P.Xbb_Xcc2 = (P.Xbb_Xcc_p + P.Xbb_Xcc_m) / 2.0
+    if abs(P.Xab_p) > 1e-12 or abs(P.Xab_m) > 1e-12:
+        P.Xab = (P.Xab_p - P.Xab_m) / 2.0
+        P.Xab2 = (P.Xab_p + P.Xab_m) / 2.0
+    if abs(P.Xac_p) > 1e-12 or abs(P.Xac_m) > 1e-12:
+        P.Xac = (P.Xac_p - P.Xac_m) / 2.0
+        P.Xac2 = (P.Xac_p + P.Xac_m) / 2.0
+    if abs(P.Xbc_p) > 1e-12 or abs(P.Xbc_m) > 1e-12:
+        P.Xbc = (P.Xbc_p - P.Xbc_m) / 2.0
+        P.Xbc2 = (P.Xbc_p + P.Xbc_m) / 2.0
+    if abs(P.Caa_p) > 1e-12 or abs(P.Caa_m) > 1e-12:
+        P.Caa = (P.Caa_p - P.Caa_m) / 2.0
+        P.Caa2 = (P.Caa_p + P.Caa_m) / 2.0
+    if abs(P.Cbb_p) > 1e-12 or abs(P.Cbb_m) > 1e-12:
+        P.Cbb = (P.Cbb_p - P.Cbb_m) / 2.0
+        P.Cbb2 = (P.Cbb_p + P.Cbb_m) / 2.0
+    if abs(P.Ccc_p) > 1e-12 or abs(P.Ccc_m) > 1e-12:
+        P.Ccc = (P.Ccc_p - P.Ccc_m) / 2.0
+        P.Ccc2 = (P.Ccc_p + P.Ccc_m) / 2.0
+    has_spin = len(P.SPINS) > 0 and sum(P.SPINS) > 1e-5
+    I1 = P.SPINS[0] if len(P.SPINS) > 0 else 0.0
+    I2 = P.SPINS[1] if len(P.SPINS) > 1 else 0.0
+    I_max = I1 + I2
+    I_min = abs(I1 - I2)
+    stats = getattr(P, 'STATISTICS', 0)
+    rot_levels = {}
+    for J in range(Jmax + 3):
+        H_rot, K_vals = build_rot_hamiltonian(J)
+        w, v = wang_diagonalize(H_rot, J)
+        rot_levels[J] = []
+        used_pairs = set()
+        for i in range(len(w)):
+            vec = v[:, i]
+            cands = []
+            for K in range(0, J + 1):
+                if K == 0:
+                    amp = abs(vec[J])
+                    sgn = 1.0
+                else:
+                    ap = vec[J + K]
+                    am = vec[J - K]
+                    amp = abs(ap) + abs(am)
+                    sgn = 1.0 if np.real(np.conj(ap) * am) > 0 else -1.0
+                cands.append((amp, K, sgn))
+            cands.sort(key=lambda t: -t[0])
+            Ka = Kc = None
+            for amp, K, sgn in cands:
+                kc_c = (J - K) if sgn > 0 else (J + 1 - K)
+                if kc_c < 0 or kc_c > J: continue
+                if (K, kc_c) in used_pairs: continue
+                Ka, Kc = K, kc_c
+                break
+            if Ka is None:
+                for amp, K, sgn in cands:
+                    for kc_c in ((J - K), (J + 1 - K)):
+                        if 0 <= kc_c <= J and (K, kc_c) not in used_pairs:
+                            Ka, Kc = K, kc_c
+                            break
+                    if Ka is not None: break
+            if Ka is None:
+                Ka, Kc = cands[0][1], J - cands[0][1]
+            used_pairs.add((Ka, Kc))
+            rot_levels[J].append({
+                'J': J, 'E': w[i], 'vec': vec,
+                'Ka': Ka, 'Kc': Kc,
+                'hfs': [], 'K_vals': K_vals
+            })
+    f_vals = set()
+    for J in range(Jmax + 1):
+        if has_spin:
+            for I_val in np.arange(I_min, I_max + 1.0):
+                for f in np.arange(abs(J - I_val), J + I_val + 1.0): f_vals.add(f)
+        else:
+            f_vals.add(float(J))
+    for F in sorted(list(f_vals)):
+        basis_blocks = []
+        if has_spin:
+            valid_J = [j for j in range(Jmax + 3) if j <= F + I_max]
+            for j in valid_J:
+                for I_val in np.arange(I_min, I_max + 1.0):
+                    if abs(F - j) <= I_val <= F + j:
+                        basis_blocks.append((j, I_val))
+        else:
+            basis_blocks = [(int(F), 0.0)]
+        if not basis_blocks: continue
+        dim = sum(2 * j + 1 for j, I_val in basis_blocks)
+        H_tot = np.zeros((dim, dim), dtype=complex)
+        idx_offset = 0
+        basis_map = []
+        block_offsets = {}
+        for j, I_val in basis_blocks:
+            H_rot, K_vals = build_rot_hamiltonian(j)
+            size = 2 * j + 1
+            H_tot[idx_offset:idx_offset + size, idx_offset:idx_offset + size] = H_rot
+            block_offsets[(j, I_val)] = idx_offset
+            for k in K_vals: basis_map.append((j, I_val, k))
+            idx_offset += size
+        if has_spin and I_max > 1e-9:
+            for idx1, (j1, I_a) in enumerate(basis_blocks):
+                for idx2, (j2, I_b) in enumerate(basis_blocks):
+                    if idx1 > idx2: continue
+                    off1, s1_rot = block_offsets[(j1, I_a)], 2 * j1 + 1
+                    off2, s2_rot = block_offsets[(j2, I_b)], 2 * j2 + 1
+                    Total_block_rot = np.zeros((s1_rot, s2_rot), dtype=complex)
+                    Total_block_rot += build_quadrupole_block(j1, j2, I_a, I_b, F)
+                    Total_block_rot += build_spin_rotation_block(j1, j2, I_a, I_b, F)
+                    Total_block_rot += build_spin_spin_block(j1, j2, I_a, I_b, F)
+                    H_tot[off1:off1 + s1_rot, off2:off2 + s2_rot] += Total_block_rot
+                    if idx1 != idx2:
+                        H_tot[off2:off2 + s2_rot, off1:off1 + s1_rot] += Total_block_rot.conj().T
+        w, v = np.linalg.eigh(H_tot)
+        for i in range(len(w)):
+            eig_val = w[i]
+            eig_vec = v[:, i]
+            dom_idx = np.argmax(np.abs(eig_vec))
+            dom_J, dom_I, dom_K = basis_map[dom_idx]
+            if dom_J > Jmax: continue
+            j_start = block_offsets[(dom_J, dom_I)]
+            vec_J = eig_vec[j_start:j_start + (2 * dom_J + 1)]
+            best_ov = -1.0
+            match_idx = 0
+            if dom_J > 0 and len(rot_levels[dom_J]) > 0:
+                for ri, rstate in enumerate(rot_levels[dom_J]):
+                    ov = abs(np.vdot(rstate['vec'], vec_J))
+                    if ov > best_ov:
+                        best_ov = ov
+                        match_idx = ri
+            matched_state = rot_levels[dom_J][match_idx]
+            Ka = matched_state['Ka']
+            Kc = matched_state['Kc']
+            if stats != 0 and has_spin and I2 > 1e-9:
+                parity_sum = (Ka + Kc) % 2
+                parity_I = int(round(dom_I)) % 2
+                if stats == 1 and parity_sum != parity_I:
+                    continue
+                if stats == 2 and parity_sum == parity_I:
+                    continue
+            F1 = get_sequential_qn(dom_J, dom_I, F, I1, I2)
+            rot_levels[dom_J][match_idx]['hfs'].append({
+                'F': F, 'F1': F1, 'I': dom_I, 'E': eig_val, 'vec': vec_J,
+                'vec_full': eig_vec.copy(),
+                'basis_states': list(basis_map),
+                'Ka': Ka, 'Kc': Kc, 'K_vals': np.arange(-dom_J, dom_J + 1)
+            })
+    return {J: rot_levels[J] for J in range(Jmax + 1)}
+
+def solve_energy_levels_3spin(Jmax):
+    rot_levels = {}
+    for J in range(Jmax + 3):
+        basis = generate_uncoupled_basis(J, -1.0)
+        if not basis: continue
+        H_tot = build_uncoupled_hamiltonian(basis)
+        if len(H_tot) == 0: continue
+        w, v = np.linalg.eigh(H_tot)
+        idx_sort = np.argsort(w)
+        w = w[idx_sort]
+        v = v[:, idx_sort]
+        states = []
+        for i in range(len(w)):
+            energy = w[i]
+            dom_idx = np.argmax(np.abs(v[:, i]))
+            b = basis[dom_idx]
+            n_val = J
+            k_val = b.get('K', 0.0)
+            Ka = abs(k_val)
+            f1_val = b.get('F1', n_val)
+            f2_val = b.get('F2', n_val)
+            f3_val = b.get('F3', n_val)
+            f_final = b.get('F5', b.get('F3', b.get('F2', b.get('F1', n_val))))
+            states.append({
+                'E': energy, 'N': n_val, 'Ka': Ka, 'wang': 1, 'vec': v[:, i],
+                'hfs': [{'E': energy, 'F1': f1_val, 'F2': f2_val, 'F3': f3_val, 'F': f_final}]
+            })
+        rot_levels[J] = []
+        groups = {}
+        for s in states:
+            h = s['hfs'][0]
+            key = (s['N'], s['Ka'], h.get('F1', 0), h.get('F2', 0), h.get('F3', 0), h['F'])
+            if key not in groups: groups[key] = []
+            groups[key].append(s)
+        for key, members in groups.items():
+            N, Ka = key[0], key[1]
+            if Ka == 0:
+                members.sort(key=lambda x: x['E'])
+                members[0]['Kc'] = N
+                rot_levels[J].append(members[0])
+            else:
+                members[0]['Kc'] = N - Ka + 1
+                if len(members) > 1: members[1]['Kc'] = N - Ka
+                members.sort(key=lambda x: -x['Kc'])
+                for m in members: rot_levels[J].append(m)
+    return rot_levels
+
+def solve_energy_levels(Jmax, sigma=0):
+    if P.FORMAT == '3SPIN': return solve_energy_levels_3spin(Jmax)
+    else: return solve_energy_levels_srr(Jmax)
+
+# ===================================================================
+# 8. Fitter 
+# ===================================================================
+def run_fit_sr(vary_list):
+    print(f"--- Matrix Fit (SR Engine) ---")
+    NDATA = len(Run.LINES)
+    IDM = NDATA + 10
+    KDM = 60
+    SIGMA = 0.0
+    SE_out = np.zeros(61)
+    true_rms = 0.0
+    EC = np.zeros(IDM)
+    V = np.zeros(IDM)
+    ENO = np.zeros(IDM)
+    W = np.zeros(IDM)
+    N_arr = np.zeros(IDM)
+    K_arr = np.zeros(IDM)
+    FJ_arr = np.zeros(IDM)
+    F_arr = np.zeros(IDM)
+    G_arr = np.zeros(IDM)
+    R_arr = np.zeros(IDM)
+    ISYM = np.zeros(IDM, dtype=int)
+    N_arr_L = np.zeros(IDM)
+    K_arr_L = np.zeros(IDM)
+    FJ_arr_L = np.zeros(IDM)
+    F_arr_L = np.zeros(IDM)
+    G_arr_L = np.zeros(IDM)
+    R_arr_L = np.zeros(IDM)
+    ISYM_L = np.zeros(IDM, dtype=int)
+    Man_arr = np.ones(IDM, dtype=int)
+    num_nuc_spins = len([s for s in P.SPINS if s > 1e-5])
+    for i in range(NDATA):
+        row = Run.LINES[i]
+        idx = i + 1
+        Man_arr[idx] = row.Manifold
+        N_arr[idx] = row.N1
+        K_arr[idx] = row.K1
+        FJ_arr[idx] = row.J1 if row.J1 is not None else 0
+        N_arr_L[idx] = row.N2
+        K_arr_L[idx] = row.K2
+        FJ_arr_L[idx] = row.J2 if row.J2 is not None else 0
+        ISYM[idx] = row.Kp1 % 2
+        ISYM_L[idx] = row.Kp2 % 2
+        if SR_STATE.SYM_MODE:
+            F_arr[idx] = row.F1_1 if row.F1_1 is not None else 0
+            G_arr[idx] = row.F1_2 if row.F1_2 is not None else F_arr[idx]
+            R_arr[idx] = row.F1 if row.F1 is not None else G_arr[idx]
+            F_arr_L[idx] = row.F2_1 if row.F2_1 is not None else 0
+            G_arr_L[idx] = row.F2_2 if row.F2_2 is not None else F_arr_L[idx]
+            R_arr_L[idx] = row.F2 if row.F2 is not None else G_arr_L[idx]
+        elif num_nuc_spins == 3:
+            F_arr[idx] = row.F1_1 if row.F1_1 is not None else 0
+            G_arr[idx] = row.F1_2 if row.F1_2 is not None else 0
+            R_arr[idx] = row.F1 if row.F1 is not None else 0
+            F_arr_L[idx] = row.F2_1 if row.F2_1 is not None else 0
+            G_arr_L[idx] = row.F2_2 if row.F2_2 is not None else 0
+            R_arr_L[idx] = row.F2 if row.F2 is not None else 0
+        elif num_nuc_spins == 2:
+            F_arr[idx] = row.F1_1 if row.F1_1 is not None else 0
+            G_arr[idx] = row.F1 if row.F1 is not None else 0
+            R_arr[idx] = row.F1 if row.F1 is not None else 0
+            F_arr_L[idx] = row.F2_1 if row.F2_1 is not None else 0
+            G_arr_L[idx] = row.F2 if row.F2 is not None else 0
+            R_arr_L[idx] = row.F2 if row.F2 is not None else 0
+        else:
+            F_arr[idx] = row.F1 if row.F1 is not None else 0
+            G_arr[idx] = row.F1 if row.F1 is not None else 0
+            R_arr[idx] = row.F1 if row.F1 is not None else 0
+            F_arr_L[idx] = row.F2 if row.F2 is not None else 0
+            G_arr_L[idx] = row.F2 if row.F2 is not None else 0
+            R_arr_L[idx] = row.F2 if row.F2 is not None else 0
+        ENO[idx] = row.freq
+        W[idx] = row.weight
+    U = np.zeros((IDM, KDM))
+    CONFIRM = 2
+    IMPROVE_TOL = 1e-9
+    best_rms = np.inf
+    best_PAR = best_SE = best_EC = best_V = None
+    best_iter = 0
+    no_improve = 0
+    mans = Run.MANIFOLDS if Run.MANIFOLDS else [(SR_STATE.DI1, SR_STATE.DI2, SR_STATE.DI3)]
+    for ICY in range(max(1, Run.NCY)):
+        EC.fill(0.0)
+        U.fill(0.0)
+        for im, trip in enumerate(mans, start=1):
+            SR_STATE.DI1, SR_STATE.DI2, SR_STATE.DI3 = trip
+            SR_STATE.MXBLK = int(16.0 * (trip[0] + 0.5) * (trip[1] + 0.5) * (trip[2] + 0.5))
+            mrows = np.nonzero(Man_arr[1:NDATA + 1] == im)[0] + 1
+            if mrows.size == 0: continue
+            for ISS in (0, 1):
+                for IA in (1, 2):
+                    R_search = R_arr if IA == 1 else R_arr_L
+                    N_s = N_arr if IA == 1 else N_arr_L
+                    K_s = K_arr if IA == 1 else K_arr_L
+                    FJ_s = FJ_arr if IA == 1 else FJ_arr_L
+                    F_s = F_arr if IA == 1 else F_arr_L
+                    G_s = G_arr if IA == 1 else G_arr_L
+                    SYM_s = ISYM if IA == 1 else ISYM_L
+                    sel_all = np.nonzero(SYM_s[1:NDATA + 1] == ISS)[0] + 1
+                    sel = np.intersect1d(mrows, sel_all)
+                    for RA in np.unique(R_search[sel]):
+                        rows = sel[R_search[sel] == RA]
+                        if rows.size == 0: continue
+                        NPT = int(rows.size)
+                        N_pass = np.concatenate(([0], N_s[rows]))
+                        K_pass = np.concatenate(([0], K_s[rows]))
+                        FJ_pass = np.concatenate(([0], FJ_s[rows]))
+                        F_pass = np.concatenate(([0], F_s[rows]))
+                        G_pass = np.concatenate(([0], G_s[rows]))
+                        EN_res, AV_res, _, _, _, _, _, _ = solve_sr_energies(
+                            N_pass, K_pass, FJ_pass, F_pass, G_pass, RA, NPT, ISS, IDM, KDM, 20, 1)
+                        XUL = 1.0 if IA == 1 else -1.0
+                        EC[rows] += EN_res[1:NPT + 1] * XUL
+                        U[rows, 1:SR_STATE.NFVAR + 1] += AV_res[1:SR_STATE.NFVAR + 1, 1:NPT + 1].T * XUL
+        V[1:NDATA + 1] = ENO[1:NDATA + 1] - EC[1:NDATA + 1]
+        if SR_STATE.NFVAR > 0:
+            X_out, SE_out, SIGMA = solve_least_squares(U, V, W, SR_STATE.NFVAR, NDATA)
+            print(f" Iteration {ICY + 1:2d} ... RMS: {SIGMA:.6f} MHz")
+            if (not np.isfinite(SIGMA)) or SIGMA > 1e7:
+                print(" Divergence guard triggered: stopping.")
+                break
+            if SIGMA < best_rms - IMPROVE_TOL:
+                best_rms = SIGMA
+                best_PAR = SR_STATE.PAR.copy()
+                best_SE = SE_out.copy()
+                best_EC = EC.copy()
+                best_V = V.copy()
+                best_iter = ICY + 1
+                no_improve = 0
+            else:
+                no_improve += 1
+            for I in range(1, SR_STATE.NFVAR + 1):
+                SR_STATE.PAR[SR_STATE.NIND[I]] += X_out[I] * SR_STATE.DUMP
+            if no_improve >= CONFIRM:
+                print(f" Minimum CONFIRMED at iteration {best_iter} (RMS={best_rms:.5f}). Stopping.")
+                break
+            if np.max(np.abs(X_out[1:SR_STATE.NFVAR + 1])) < 1e-8:
+                print(" Converged (corrections < 1e-8).")
+                break
+        else:
+            SE_out = np.zeros(61)
+            SIGMA = 0.0
+            break
+    SR_STATE.DI1, SR_STATE.DI2, SR_STATE.DI3 = mans[0]
+    SR_STATE.MXBLK = int(16.0 * (mans[0][0] + 0.5) * (mans[0][1] + 0.5) * (mans[0][2] + 0.5))
+    if best_PAR is not None and best_iter != ICY + 1:
+        print(f" Rolling back to iteration {best_iter} parameter set.")
+        SR_STATE.PAR[:] = best_PAR
+        SE_out = best_SE
+        SIGMA = best_rms
+        EC[:] = best_EC
+        V[:] = best_V
+    P.A = SR_STATE.PAR[1]
+    P.B = SR_STATE.PAR[2]
+    P.C = SR_STATE.PAR[3]
+    P.DJ = SR_STATE.PAR[4]
+    P.DJK = SR_STATE.PAR[5]
+    P.DK = SR_STATE.PAR[6]
+    P.dJ = SR_STATE.PAR[7]
+    P.dK = SR_STATE.PAR[8]
+    P.Eaa = SR_STATE.PAR[16]
+    P.Ebb = SR_STATE.PAR[17]
+    P.Ecc = SR_STATE.PAR[18]
+    P.Eab = SR_STATE.PAR[19]
+    P.Xaa = SR_STATE.PAR[33]
+    P.Xab = SR_STATE.PAR[35]
+    P.AF = SR_STATE.PAR[26]
+    P.TAA = SR_STATE.PAR[27]
+    P.TAB = SR_STATE.PAR[29]
+    p_vec = np.zeros(len(vary_list))
+    unc = np.zeros(len(vary_list))
+    p_vec_idx = 0
+    for v_item in Run.VARY:
+        if v_item[2] == 2:
+            sr_name = v_item[0].upper()
+            sr_idx = _SR_NAME_TO_INDEX.get(sr_name, 0)
+            if sr_idx > 0:
+                p_vec[p_vec_idx] = SR_STATE.PAR[sr_idx]
+                for j in range(1, SR_STATE.NFVAR + 1):
+                    if SR_STATE.NIND[j] == sr_idx:
+                        unc[p_vec_idx] = SE_out[j]
+                        break
+                p_vec_idx += 1
+    res_mask = W[1:NDATA + 1] != 0.0
+    rr = V[1:NDATA + 1][res_mask]
+    true_rms = math.sqrt(float(np.sum(rr**2)) / rr.size) if rr.size else 0.0
+    RSS = float(np.sum(rr**2))
+    rms_w = SIGMA
+    for i in range(NDATA):
+        Run.LINES[i].calc = EC[i + 1]
+        Run.LINES[i].res = V[i + 1]
+    return p_vec, unc, RSS, rms_w, true_rms
+
+def run_fit(vary_list):
+    if P.FORMAT == 'SR':
+        return run_fit_sr(vary_list)
+    print(f"--- Matrix Fit (Numerical Differentiation) ---")
+    if P.OLVL > 0: print(f"Loaded Settings: FTH={P.FTH}, FDIF={P.FDIF}, DUMP={P.DUMP}")
+    p_vec = np.array([getattr(P, p) for p in vary_list])
+    def get_residuals(curr_params):
+        for p, val in zip(vary_list, curr_params): setattr(P, p, val)
+        needed_J = max([max(ln.N1, ln.N2) for ln in Run.LINES] + [0])
+        num_nuc_spins = len([s for s in P.SPINS if s > 1e-5])
+        if P.FORMAT == '3SPIN':
+            levels_A = solve_energy_levels_3spin(needed_J)
+            levels_E = levels_A
+        else:
+            levels_A = solve_energy_levels_srr(needed_J)
+            levels_E = levels_A
+        resids = []
+        for ln in Run.LINES:
+            levels = levels_E if ln.Sym == 1 else levels_A
+            J1_states = levels.get(ln.N1, [])
+            J2_states = levels.get(ln.N2, [])
+            e_up = None
+            e_low = None
+            if P.FORMAT == '3SPIN':
+                for st in J1_states:
+                    if abs(st.get('Ka', -1) - ln.K1) < 0.1 and abs(st.get('Kc', -1) - ln.Kp1) < 0.1:
+                        for hfs in st.get('hfs', []):
+                            if num_nuc_spins >= 3 and abs(hfs.get('F1', ln.F1_1) - ln.F1_1) < 0.1 and abs(hfs.get('F', ln.F1) - ln.F1) < 0.1:
+                                e_up = hfs['E']
+                                break
+                            elif num_nuc_spins == 2 and abs(hfs.get('F1', ln.F1_1) - ln.F1_1) < 0.1 and abs(hfs.get('F', ln.F1) - ln.F1) < 0.1:
+                                e_up = hfs['E']
+                                break
+                            elif num_nuc_spins <= 1 and abs(hfs.get('F', ln.F1) - ln.F1) < 0.1:
+                                e_up = hfs['E']
+                                break
+                    if e_up is not None: break
+                for st in J2_states:
+                    if abs(st.get('Ka', -1) - ln.K2) < 0.1 and abs(st.get('Kc', -1) - ln.Kp2) < 0.1:
+                        for hfs in st.get('hfs', []):
+                            if num_nuc_spins >= 3 and abs(hfs.get('F1', ln.F2_1) - ln.F2_1) < 0.1 and abs(hfs.get('F', ln.F2) - ln.F2) < 0.1:
+                                e_low = hfs['E']
+                                break
+                            elif num_nuc_spins == 2 and abs(hfs.get('F1', ln.F2_1) - ln.F2_1) < 0.1 and abs(hfs.get('F', ln.F2) - ln.F2) < 0.1:
+                                e_low = hfs['E']
+                                break
+                            elif num_nuc_spins <= 1 and abs(hfs.get('F', ln.F2) - ln.F2) < 0.1:
+                                e_low = hfs['E']
+                                break
+                    if e_low is not None: break
+            else:
+                for st in J1_states:
+                    if abs(st.get('K', st.get('Ka', -1)) - ln.K1) < 0.1 and abs(st.get('Kp', st.get('Kc', -1)) - ln.Kp1) < 0.1:
+                        if num_nuc_spins == 0:
+                            e_up = st['E']
+                            break
+                        for hfs in st.get('hfs', [st]):
+                            # stats=0 branch 
+                            if num_nuc_spins >= 2 and getattr(P, 'STATISTICS', 0) == 0:
+                                _keys = ('I', 'F1') if SRR_TWO_SPIN_LABEL == 'I' else ('F1', 'I')
+                                for _key in _keys:
+                                    if abs(hfs.get(_key, -99.0) - getattr(ln, 'I1', -1)) < 0.1 and abs(hfs.get('F', -99.0) - getattr(ln, 'F1', -1)) < 0.1:
+                                        e_up = hfs['E']
+                                        break
+                                if e_up is not None:
+                                    break
+                            elif num_nuc_spins >= 2:
+                                if abs(hfs.get('I', getattr(ln, 'I1', -1)) - getattr(ln, 'I1', -1)) < 0.1 and abs(hfs.get('F', getattr(ln, 'F1', -1)) - getattr(ln, 'F1', -1)) < 0.1:
+                                    e_up = hfs['E']
+                                    break
+                            elif num_nuc_spins == 1 and abs(hfs.get('F', getattr(ln, 'F1', -1)) - getattr(ln, 'F1', -1)) < 0.1:
+                                e_up = hfs['E']
+                                break
+                    if e_up is not None: break
+                for st in J2_states:
+                    if abs(st.get('K', st.get('Ka', -1)) - ln.K2) < 0.1 and abs(st.get('Kp', st.get('Kc', -1)) - ln.Kp2) < 0.1:
+                        if num_nuc_spins == 0:
+                            e_low = st['E']
+                            break
+                        for hfs in st.get('hfs', [st]):
+                            #stats=0 
+                            if num_nuc_spins >= 2 and getattr(P, 'STATISTICS', 0) == 0:
+                                _keys = ('I', 'F1') if SRR_TWO_SPIN_LABEL == 'I' else ('F1', 'I')
+                                for _key in _keys:
+                                    if abs(hfs.get(_key, -99.0) - getattr(ln, 'I2', -1)) < 0.1 and abs(hfs.get('F', -99.0) - getattr(ln, 'F2', -1)) < 0.1:
+                                        e_low = hfs['E']
+                                        break
+                                if e_low is not None:
+                                    break
+                            elif num_nuc_spins >= 2:
+                                if abs(hfs.get('I', getattr(ln, 'I2', -1)) - getattr(ln, 'I2', -1)) < 0.1 and abs(hfs.get('F', getattr(ln, 'F2', -1)) - getattr(ln, 'F2', -1)) < 0.1:
+                                    e_low = hfs['E']
+                                    break
+                            elif num_nuc_spins == 1 and abs(hfs.get('F', getattr(ln, 'F2', -1)) - getattr(ln, 'F2', -1)) < 0.1:
+                                e_low = hfs['E']
+                                break
+                    if e_low is not None: break
+            calc = e_up - e_low if (e_up is not None and e_low is not None) else 0.0
+            ln.calc = calc
+            ln.res = ln.freq - calc
+            resids.append(ln.res)
+        return np.array(resids)
+    prev_rms = None
+    for it in range(max(1, Run.NCY)):
+        r0 = get_residuals(p_vec)
+        raw_rms_current = np.sqrt(np.mean(r0**2))
+        print(f" Iteration {it + 1:2d} ... RMS: {raw_rms_current:.6f} MHz")
+        current_rss = np.sum([ln.weight * ln.res**2 for ln in Run.LINES])
+        current_rms = np.sqrt(current_rss / max(1, len(Run.LINES)))
+        if prev_rms is not None:
+            frac_change = abs(prev_rms - current_rms) / (prev_rms + 1e-20)
+            if frac_change < P.FTH:
+                print(" Converged! RMS change is less than FTH.")
+                break
+        prev_rms = current_rms
+        jac = []
+        step = P.FDIF
+        for i, p_name in enumerate(vary_list):
+            p_save = p_vec[i]
+            p_vec[i] += step
+            r_plus = get_residuals(p_vec)
+            p_vec[i] = p_save
+            deriv = (r0 - r_plus) / step
+            jac.append(deriv)
+        Jac = np.array(jac).T
+        W = np.diag([ln.weight for ln in Run.LINES])
+        JtW = Jac.T @ W
+        Alpha = JtW @ Jac + np.eye(len(p_vec)) * P.DUMP
+        Beta = JtW @ r0
+        try: delta_p = np.linalg.solve(Alpha, Beta)
+        except: delta_p = np.linalg.pinv(Alpha) @ Beta
+        if P.OLVL > 1: print(f"  Parameter Shifts: {delta_p}")
+        p_vec += delta_p
+        if np.max(np.abs(delta_p)) < 1e-7:
+            print(" Converged! Parameter shifts are negligible.")
+            break
+    r_fin = get_residuals(p_vec)
+    RSS = np.sum([ln.weight * ln.res**2 for ln in Run.LINES])
+    dof = max(1, len(Run.LINES) - len(p_vec))
+    rms_fit = np.sqrt(RSS / len(Run.LINES))
+    raw_rms = np.sqrt(np.mean(r_fin**2))
+    print(f" Final RMS: {raw_rms:.6f} MHz")
+    Cov = np.linalg.pinv(Jac.T @ W @ Jac) * (RSS / dof)
+    diag_cov = np.diag(Cov).copy()
+    diag_cov[diag_cov < 0] = 0.0
+    unc = np.sqrt(diag_cov)
+    return p_vec, unc, RSS, rms_fit, raw_rms
+
+# ===================================================================
+# 9. printer...beep...boop...beep creator of the outfiles n stuff
+# ===================================================================
+def fq(v):
+    if v is None: return "   0"
+    return f"{int(v)}" if v == int(v) else f"{v}"
+
+def get_qn_str(st, hfs, fmt):
+    num_nuc_spins = len([s for s in P.SPINS if s > 1e-5])
+    N = st.get('N', st.get('J', 0))
+    Ka = int(st.get('Ka', st.get('K', st.get('K1', 0))))
+    Kc = int(st.get('Kc', st.get('Kp', st.get('Kp1', 0))))
+    if fmt == 'SR':
+        s = f"{fq(N):>2} {fq(Ka):>2} {fq(Kc):>2} {fq(hfs.get('J_rad', N)):>4}"
+        if num_nuc_spins >= 3: s += f" {fq(hfs.get('F1', N)):>4} {fq(hfs.get('F2', N)):>4} {fq(hfs.get('F', N)):>4}"
+        elif num_nuc_spins == 2: s += f" {fq(hfs.get('F1', N)):>4} {fq(hfs.get('F', N)):>4}"
+        elif num_nuc_spins == 1: s += f" {fq(hfs.get('F', N)):>4}"
+        return s
+    elif fmt == '3SPIN':
+        s = f"{fq(N):>2} {fq(Ka):>2} {fq(Kc):>2}"
+        if num_nuc_spins >= 3: s += f" {fq(hfs.get('F1', N)):>4} {fq(hfs.get('F2', N)):>4} {fq(hfs.get('F', N)):>4}"
+        elif num_nuc_spins == 2: s += f" {fq(hfs.get('F1', N)):>4} {fq(hfs.get('F', N)):>4}"
+        elif num_nuc_spins == 1: s += f" {fq(hfs.get('F', N)):>4}"
+        return s
+    else:
+        s = f"{fq(N):>2} {fq(Ka):>2} {fq(Kc):>2}"
+        if num_nuc_spins >= 2:
+            if getattr(P, 'STATISTICS', 0) == 0:
+                
+                if SRR_TWO_SPIN_LABEL == 'I':
+                    lab = hfs.get('I', hfs.get('F1', 0))
+                else:
+                    lab = hfs.get('F1', hfs.get('I', 0))
+                s += f" {fq(lab):>4} {fq(hfs.get('F', N)):>4}"
+            else:
+                s += f" {fq(hfs.get('I', 0)):>4} {fq(hfs.get('F', N)):>4}"
+        elif num_nuc_spins == 1:
+            s += f" {fq(hfs.get('F', N)):>4}"
+        return s
+
+def format_val_unc(val, unc):
+    if unc <= 1e-15: return f"{val:.6f}" if isinstance(val, float) else f"{val}"
+    unc_mag = math.floor(math.log10(unc))
+    decimals = max(0, -unc_mag + 1)
+    unc_int = int(round(unc * (10**decimals)))
+    return f"{val:.{decimals}f}({unc_int})"
+
+def get_sorted_params(vary_list, x_values, uncertainties=None):
+    display_map = {
+        'A': 'A', 'B': 'B', 'C': 'C',
+        'DJ': 'DeltaJ', 'DJK': 'DeltaJK', 'DK': 'DeltaK',
+        'dJ': 'deltaJ', 'dK': 'deltaK', 'd1': 'd1', 'd2': 'd2',
+        'HJ': 'PhiJ', 'HJK': 'PhiJK', 'HKJ': 'PhiKJ', 'HK': 'PhiK',
+        'hJ': 'phiJ', 'hJK': 'phiJK', 'hK': 'phiK',
+        'h1': 'phi1', 'h2': 'phi2', 'h3': 'phi3',
+        'LJ': 'LJ', 'LJK': 'LJK', 'LKJ': 'LKJ', 'LKJ2': 'LKJ2', 'LK': 'LK',
+        'lJ': 'lJ', 'lJK': 'lJK', 'lKJ': 'lKJ', 'lK': 'lK',
+        'l1': 'l1', 'l2': 'l2', 'l3': 'l3', 'l4': 'l4',
+        'Xaa': 'Xaa', 'Xbb_Xcc': 'Xbb-Xcc', 'Xab': 'Xab', 'Xac': 'Xac', 'Xbc': 'Xbc',
+        'AF': 'aF', 'TAA': 'Taa', 'TBB_TCC': 'Tbb-Tcc', 'TAB': 'Tab',
+        'Eaa': 'Eaa', 'Ebb': 'Ebb', 'Ecc': 'Ecc', 'Eab': 'Eab',
+        'Caa': 'Caa', 'Cbb': 'Cbb', 'Ccc': 'Ccc',
+    }
+    data = {}
+    sorted_output = []
+    if uncertainties is None: uncertainties = [0.0] * len(vary_list)
+    for k, v, u in zip(vary_list, x_values, uncertainties): data[k] = (v, u)
+    order = ['A', 'B', 'C',
+             'DJ', 'DJK', 'DK', 'dJ', 'dK', 'd1', 'd2',
+             'HJ', 'HJK', 'HKJ', 'HK', 'hJ', 'hJK', 'hK',
+             'h1', 'h2', 'h3',
+             'LJ', 'LJK', 'LKJ', 'LKJ2', 'LK', 'lJ', 'lJK', 'lKJ', 'lK',
+             'l1', 'l2', 'l3', 'l4',
+             'Xaa', 'Xbb_Xcc', 'Xab', 'Xac', 'Xbc',
+             'Eaa', 'Ebb', 'Ecc', 'Eab',
+             'Caa', 'Cbb', 'Ccc',
+             'AF', 'TAA', 'TBB_TCC', 'TAB']
+    for k in order:
+        if k in data:
+            sorted_output.append((display_map.get(k, k), data[k][0], data[k][1]))
+            del data[k]
+    for k in data:
+        sorted_output.append((display_map.get(k, k), data[k][0], data[k][1]))
+    return sorted_output
+
+def write_publ_file(filename, vary_list, p_vals, unc, rms_raw):
+    """Writes the publication formatted parameters, tensor diagonalization, and residuals into a .publ file."""
+    
+    # If both PUBL and DIAG are set to 1, skip producing the file entirely.
+    if P.PUBL == 1 and P.DIAG == 1:
+        return
+
+    for k, v in zip(vary_list, p_vals):
+        setattr(P, k, v)
+        
+    def get_u(name):
+        return unc[vary_list.index(name)] if name in vary_list else 0.0
+
+    out = []
+    if P.PUBL == 2:
+        out.append(f"{Run.NAME}")
+        out.append("Inputed data: Rotational Constants")
+        out.append(f"A = {Run.INIT_A}"); out.append(f"B = {Run.INIT_B}"); out.append(f"C = {Run.INIT_C}")
+        out.append("DIPOLE MOMENTS")
+        out.append(f"MUA  = {P.MUA}"); out.append(f"MUB  = {P.MUB}"); out.append(f"MUC  = {P.MUC}")
+        out.append("--- Fitted Parameters & Derived Inertia ---")
+        out.append(f"Total fitted lines: {len(Run.LINES)}")
+        out.append(f"RMS: {rms_raw:.6f} MHz")
+        out.append("-" * 44)
+        
+        out.append("1. Rotational Constants (MHz)")
+        out.append(f"  A = {format_val_unc(P.A, get_u('A'))}")
+        out.append(f"  B = {format_val_unc(P.B, get_u('B'))}")
+        out.append(f"  C = {format_val_unc(P.C, get_u('C'))}")
+        
+        kappa = (2*P.B - P.A - P.C) / (P.A - P.C) if abs(P.A - P.C) > 1e-9 else 0.0
+        out.append(f"  Ray's Asymmetry Parameter (Kappa): {kappa:.4f}")
+        out.append("-" * 44)
+        
+        out.append("2. Distortion / Quadrupole / Radical / Internal Rotation")
+        display_map = {
+            'DJ':'DeltaJ','DJK':'DeltaJK','DK':'DeltaK','dJ':'deltaJ','dK':'deltaK','d1':'d1','d2':'d2',
+            'Xaa':'Xaa', 'Xbb_Xcc':'Xbb-Xcc', 'Xab':'Xab', 'Xac':'Xac', 'Xbc':'Xbc', 
+            'Xaa2':'Xaa2', 'Xbb_Xcc2':'Xbb-Xcc2', 'Xaa3':'Xaa3', 'Xbb_Xcc3':'Xbb-Xcc3',
+            'Xaa_p':'Xaa_P', 'Xbb_Xcc_p':'Xbb-Xcc_P', 'Xab_p':'Xab_P', 'Xac_p':'Xac_P', 'Xbc_p':'Xbc_P',
+            'Eaa':'Eaa', 'Ebb':'Ebb', 'Ecc':'Ecc', 'Eab':'Eab', 'Ebc':'Ebc', 'Eac':'Eac',
+            'AF':'aF', 'TAA':'Taa', 'TBB_TCC':'Tbb-Tcc',
+            'AF2':'aF2', 'TAA2':'Taa2', 'TBB_TCC2':'Tbb-Tcc2',
+            'AF3':'aF3', 'TAA3':'Taa3', 'TBB_TCC3':'Tbb-Tcc3',
+            'Caa':'Caa', 'Cbb':'Cbb', 'Ccc':'Ccc',
+            'F0':'F0 (GHz)', 'V3':'V3 (cm-1)'
+        }
+        
+        param_check_list = [
+            'DJ','DJK','DK','dJ','dK','d1','d2',
+            'Xaa','Xbb_Xcc','Xab','Xac','Xbc',
+            'Xaa_p','Xaa_m','Xbb_Xcc_p','Xbb_Xcc_m', 'Xaa2', 'Xbb_Xcc2', 'Xab2', 'Xac2', 'Xbc2', 'Xaa3', 'Xbb_Xcc3', 'Xab3', 'Xac3', 'Xbc3',
+            'Eaa', 'Ebb', 'Ecc', 'Eab', 'Ebc', 'Eac',
+            'Caa', 'Cbb', 'Ccc', 'Caa2', 'Cbb2', 'Ccc2', 
+            'AF', 'TAA', 'TBB_TCC', 'AF2', 'TAA2', 'TBB_TCC2', 'AF3', 'TAA3', 'TBB_TCC3',
+            'F0','V3'
+        ]
+        
+        for p_name in param_check_list:
+            if hasattr(P, p_name):
+                val = getattr(P, p_name)
+                if p_name in vary_list or val != 0.0:
+                    out.append(f"  {display_map.get(p_name, p_name):<10} = {format_val_unc(val, get_u(p_name))}")
+                    
+        out.append("-" * 44)
+        out.append("3. Derived Moments of Inertia (uA^2)")
+        out.append("  Conversion factor: 505379.010 MHz uA^2")
+        CONV = 505379.010
+        
+        Ia = CONV / P.A if P.A else 0.0
+        Ib = CONV / P.B if P.B else 0.0
+        Ic = CONV / P.C if P.C else 0.0
+        
+        u_Ia = (CONV / (P.A**2)) * get_u('A') if P.A else 0.0
+        u_Ib = (CONV / (P.B**2)) * get_u('B') if P.B else 0.0
+        u_Ic = (CONV / (P.C**2)) * get_u('C') if P.C else 0.0
+        
+        out.append(f"  Ia = {format_val_unc(Ia, u_Ia)}")
+        out.append(f"  Ib = {format_val_unc(Ib, u_Ib)}")
+        out.append(f"  Ic = {format_val_unc(Ic, u_Ic)}\n")
+        
+        defect = Ic - Ia - Ib
+        u_defect = math.sqrt(u_Ic**2 + u_Ia**2 + u_Ib**2)
+        out.append(f"  Inertial Defect (Ic - Ia - Ib) = {format_val_unc(defect, u_defect)} uA^2\n")
+
+        Pa = (Ib + Ic - Ia) / 2
+        Pb = (Ic + Ia - Ib) / 2
+        Pc = (Ia + Ib - Ic) / 2
+        u_P = 0.5 * math.sqrt(u_Ia**2 + u_Ib**2 + u_Ic**2)
+        
+        out.append("4. Second Moments (uA^2)")
+        out.append(f"  Pa = {format_val_unc(Pa, u_P)}")
+        out.append(f"  Pb = {format_val_unc(Pb, u_P)}")
+        out.append(f"  Pc = {format_val_unc(Pc, u_P)}\n")
+
+
+    if P.DIAG == 2:
+        Xaa = P.Xaa
+        Xbb = -0.5*P.Xaa + 0.5*P.Xbb_Xcc
+        Xcc = -0.5*P.Xaa - 0.5*P.Xbb_Xcc
+        
+        M = np.array([[Xaa, P.Xab, P.Xac],
+                      [P.Xab, Xbb, P.Xbc],
+                      [P.Xac, P.Xbc, Xcc]])
+                      
+        eigenvalues, eigenvectors = np.linalg.eig(M)
+        sort_indices = np.argsort(np.abs(eigenvalues))[::-1]
+        sorted_evals = eigenvalues[sort_indices]
+        sorted_evecs = eigenvectors[:, sort_indices]
+        
+        Xzz = sorted_evals[0]
+        Xxx = sorted_evals[1]
+        Xyy = sorted_evals[2]
+        
+        # --- Propagate errors to ALL tensor elements and derived constants ---
+        def get_eigenval_derivs(vec):
+            va, vb, vc = vec
+            d_Xaa = va**2 - 0.5*vb**2 - 0.5*vc**2
+            d_Xbb_Xcc = 0.5*vb**2 - 0.5*vc**2
+            d_Xab = 2 * va * vb
+            d_Xac = 2 * va * vc
+            d_Xbc = 2 * vb * vc
+            return np.array([d_Xaa, d_Xbb_Xcc, d_Xab, d_Xac, d_Xbc])
+        
+        dXzz_dp = get_eigenval_derivs(sorted_evecs[:, 0])
+        dXxx_dp = get_eigenval_derivs(sorted_evecs[:, 1])
+        dXyy_dp = get_eigenval_derivs(sorted_evecs[:, 2])
+        
+        p_uncs = np.array([get_u('Xaa'), get_u('Xbb_Xcc'), get_u('Xab'), get_u('Xac'), get_u('Xbc')])
+        
+        u_Xzz = math.sqrt(np.sum((dXzz_dp * p_uncs)**2))
+        u_Xxx = math.sqrt(np.sum((dXxx_dp * p_uncs)**2))
+        u_Xyy = math.sqrt(np.sum((dXyy_dp * p_uncs)**2))
+
+        out.append("\n--- Diagonalization of Principal Quadrupole Tensor ---")
+        out.append("Matrix M:\n" + str(M))
+        out.append(f"Sorted Eigenvalues: {sorted_evals}")
+        out.append("-" * 44)
+        
+        out.append(f"Xzz = {format_val_unc(Xzz, u_Xzz)}")
+        out.append(f"Xxx = {format_val_unc(Xxx, u_Xxx)}")
+        out.append(f"Xyy = {format_val_unc(Xyy, u_Xyy)}")
+        
+        if abs(Xzz) > 1e-12:
+            eta = (Xxx - Xyy) / Xzz
+            # Chain rule to propagate to Eta
+            dEta_dp = (dXxx_dp - dXyy_dp) / Xzz - ((Xxx - Xyy) / (Xzz**2)) * dXzz_dp
+            u_eta = math.sqrt(np.sum((dEta_dp * p_uncs)**2))
+            out.append(f"Eta = {format_val_unc(eta, u_eta)}")
+        else:
+            out.append("Eta = Undefined (Xzz is 0)")
+            
+        out.append("-" * 44)
+        
+        sigma = (1 + (Xzz / P.eQq_I))
+        # Chain rule to propagate to Sigma
+        dSigma_dp = dXzz_dp / P.eQq_I
+        u_sigma = math.sqrt(np.sum((dSigma_dp * p_uncs)**2))
+        out.append(f"Sigma = {format_val_unc(sigma, u_sigma)}")
+        
+        pi = (2 / 3) * (Xxx - Xyy) / P.eQq_I
+        # Chain rule to propagate to Pi
+        dPi_dp = (2 / 3) * (dXxx_dp - dXyy_dp) / P.eQq_I
+        u_pi = math.sqrt(np.sum((dPi_dp * p_uncs)**2))
+        out.append(f"Pi = {format_val_unc(pi, u_pi)}")
+        
+        ic = pi + sigma
+        # Chain rule to propagate to Ionic Character
+        dIc_dp = dPi_dp + dSigma_dp
+        u_ic = math.sqrt(np.sum((dIc_dp * p_uncs)**2))
+        out.append(f"Ionic character = {format_val_unc(ic, u_ic)}")
+        out.append("-" * 45 + "\n")
+
+    if Run.LINES:
+        out.append("\n--- Fitted Transitions & Residuals ---")
+        has_spin = (len(P.SPINS) > 0 and sum(P.SPINS) > 1e-5)
+        hdr = "          J Ka Kc F      J Ka Kc F      Obs          Calc         Diff        Error      line count" if has_spin else "          J Ka Kc      J Ka Kc      Obs          Calc         Diff        Error      line count"
+        out.append(hdr)
+        
+        for i, ln in enumerate(Run.LINES):
+            if has_spin and ln.F1 is not None:
+                su = f"{ln.N1:2d} {ln.K1:1d} {ln.Kp1:1d} {ln.F1:4.1f}"
+                sl = f"{ln.N2:2d} {ln.K2:1d} {ln.Kp2:1d} {ln.F2:4.1f}"
+            else:
+                su = f"{ln.N1:2d} {ln.K1:1d} {ln.Kp1:1d}    "
+                sl = f"{ln.N2:2d} {ln.K2:1d} {ln.Kp2:1d}    "
+            
+            # Formatting line output accurately
+            out.append(f"   {su}        {sl}            {ln.freq:9.4f}     {ln.calc:9.4f}  {ln.res:10.5f}    {ln.error:.4f}   {i+1}")
+            
+
+    with open(filename, 'w') as f:
+        f.write("\n".join(out))
+        
+    print(f"\nGenerated {filename}")
+
+
+
+def write_pred_file(filename, vary_list, p_vals, unc, rss, rms_w, rms_raw):
+    now = datetime.datetime.now()
+    kappa = (2 * P.B - P.A - P.C) / (P.A - P.C) if abs(P.A - P.C) > 1e-9 else 0.0
+    num_nuc_spins = len([s for s in P.SPINS if s > 1e-5])
+    with open(filename, 'w') as f:
+        f.write(f"{now.strftime('%H:%M:%S')}         MONTH={now.month}  DAY={now.day}  {now.year}\n")
+        f.write("Input data:\nRotational Constants\n")
+        f.write(f"A = {Run.INIT_A}\nB = {Run.INIT_B}\nC = {Run.INIT_C}\n")
+        f.write(f"DIPOLE MOMENTS\nMUA  = {P.MUA}\nMUB  = {P.MUB}\nMUC  = {P.MUC}\n")
+        f.write(f"--- {P.FORMAT} HYPERFINE FIT ---\n")
+        f.write(f"Input: {filename.replace('.pred', '.txt')}\nMolecule : {Run.NAME}\n")
+        f.write(f"Hamiltonian: Watson {P.REDUCTION}-reduction ({P.REP} representation)\n")
+        f.write(f"Loaded {len(Run.LINES)} transitions.\nFrequency Range: {P.FMIN} - {P.FMAX} MHz\n")
+        f.write(f"Ray's Asymmetry Parameter (Kappa): {kappa:.4f}\n")
+        f.write(f"Fitting {len(vary_list)} params: {vary_list}\n")
+        f.write("--- Fit Results ---\n")
+        f.write(f"RMS (Weighted):   {rms_w:.6f} (Target: ~1.0)\nRMS (Unweighted): {rms_raw:.6f} MHz\n")
+        f.write(f"          {'Parameters':<23}{'Value':<18}Uncertainty\n" + "-" * 50 + "\n")
+        for name, val, u in get_sorted_params(vary_list, p_vals, unc):
+            f.write(f" {name:>14}             {val:13.8f}               {u:10.8f}\n")
+        f.write("\n--- Residuals (MHz) ---\n")
+        if P.FORMAT == 'SR':
+            if num_nuc_spins >= 3: hdr = "          N Ka Kc    J   F1   F2    F      N Ka Kc    J   F1   F2    F         Obs        Calc       Diff      Error"
+            elif num_nuc_spins == 2: hdr = "          N Ka Kc    J   F1    F         N Ka Kc    J   F1    F             Obs        Calc       Diff      Error"
+            elif num_nuc_spins == 1: hdr = "          N Ka Kc    J    F             N Ka Kc    J    F                Obs        Calc       Diff      Error"
+            else: hdr = "          N Ka Kc    J               N Ka Kc    J                  Obs        Calc       Diff      Error"
+        elif P.FORMAT == '3SPIN':
+            if num_nuc_spins >= 3: hdr = "          J Ka Kc   F1   F2    F         J Ka Kc   F1   F2    F             Obs        Calc       Diff      Error"
+            elif num_nuc_spins == 2: hdr = "          J Ka Kc   F1    F             J Ka Kc   F1    F                Obs        Calc       Diff      Error"
+            elif num_nuc_spins == 1: hdr = "          J Ka Kc    F                J Ka Kc    F                  Obs        Calc       Diff      Error"
+            else: hdr = "          J Ka Kc                         J Ka Kc                     Obs        Calc       Diff      Error"
+        else:
+            if num_nuc_spins >= 2: hdr = "          J Ka Kc    I    F             J Ka Kc    I    F                Obs        Calc       Diff      Error"
+            elif num_nuc_spins == 1: hdr = "          J Ka Kc    F                J Ka Kc    F                  Obs        Calc       Diff      Error"
+            else: hdr = "          J Ka Kc                         J Ka Kc                     Obs        Calc       Diff      Error"
+        f.write(f"{hdr}\n")
+        f.write("-" * len(hdr) + "\n")
+        for ln in Run.LINES:
+            if P.FORMAT == 'SR':
+                su = f"{ln.N1:2d} {ln.K1:2d} {ln.Kp1:2d} {fq(ln.J1):>4}"
+                sl = f"{ln.N2:2d} {ln.K2:2d} {ln.Kp2:2d} {fq(ln.J2):>4}"
+                if num_nuc_spins >= 3:
+                    su += f" {fq(ln.F1_1):>4} {fq(ln.F1_2):>4} {fq(ln.F1):>4}"
+                    sl += f" {fq(ln.F2_1):>4} {fq(ln.F2_2):>4} {fq(ln.F2):>4}"
+                elif num_nuc_spins == 2:
+                    su += f" {fq(ln.F1_1):>4} {fq(ln.F1):>4}"
+                    sl += f" {fq(ln.F2_1):>4} {fq(ln.F2):>4}"
+                elif num_nuc_spins == 1:
+                    su += f" {fq(ln.F1):>4}"
+                    sl += f" {fq(ln.F2):>4}"
+            elif P.FORMAT == '3SPIN':
+                su = f"{ln.N1:2d} {ln.K1:2d} {ln.Kp1:2d}"
+                sl = f"{ln.N2:2d} {ln.K2:2d} {ln.Kp2:2d}"
+                if num_nuc_spins >= 3:
+                    su += f" {fq(ln.F1_1):>4} {fq(ln.F1_2):>4} {fq(ln.F1):>4}"
+                    sl += f" {fq(ln.F2_1):>4} {fq(ln.F2_2):>4} {fq(ln.F2):>4}"
+                elif num_nuc_spins == 2:
+                    su += f" {fq(ln.F1_1):>4} {fq(ln.F1):>4}"
+                    sl += f" {fq(ln.F2_1):>4} {fq(ln.F2):>4}"
+                elif num_nuc_spins == 1:
+                    su += f" {fq(ln.F1):>4}"
+                    sl += f" {fq(ln.F2):>4}"
+            else:
+                su = f"{ln.N1:2d} {ln.K1:2d} {ln.Kp1:2d}"
+                sl = f"{ln.N2:2d} {ln.K2:2d} {ln.Kp2:2d}"
+                if num_nuc_spins >= 2:
+                    su += f" {fq(ln.I1):>4} {fq(ln.F1):>4}"
+                    sl += f" {fq(ln.I2):>4} {fq(ln.F2):>4}"
+                elif num_nuc_spins == 1:
+                    su += f" {fq(ln.F1):>4}"
+                    sl += f" {fq(ln.F2):>4}"
+            f.write(f"   {su}   {sl}     {ln.freq:10.4f}   {ln.calc:10.4f}   {ln.res:8.5f}   {ln.error:6.4f}\n")
+        f.write("-" * len(hdr) + "\nPredictions (Center Frequencies)\n")
+        if P.FORMAT == 'SR':
+            states, eigenvectors = generate_all_levels(P.JMAX)
+            trans = build_transition_catalog(states, eigenvectors, num_nuc_spins, P.MUA, P.MUB, P.MUC, P.FMIN, P.FMAX, P.TEMP, P.LInt)
+            groups = {}
+            for t in trans:
+                u, l = t['u'], t['l']
+                key = (u['N'], u['Ka'], u['Kc'], l['N'], l['Ka'], l['Kc'])
+                groups.setdefault(key, []).append(t['freq'])
+            center = {}
+            for key, vals in groups.items():
+                Nu, Kau, Kcu, Nl, Kal, Kcl = key
+                if abs(Kau - Kal) % 2 == 0: tt = "A type"
+                elif abs(Kcu - Kcl) % 2 == 0: tt = "C type"
+                else: tt = "B type"
+                center.setdefault((Nu, tt), []).append((key, sum(vals) / len(vals)))
+            order = {"A type": 1, "B type": 2, "C type": 3}
+            for Jv in sorted({k[0] for k in center}):
+                for gk in sorted([k for k in center if k[0] == Jv], key=lambda x: order.get(x[1], 4)):
+                    f.write(f"     {gk[1]} transitions for J = {gk[0]}\n")
+                    for item in sorted(center[gk], key=lambda x: (x[0][1], x[0][2])):
+                        k = item[0]
+                        f.write(f" {k[0]:2d} {k[1]:4d} {k[2]:4d}     {k[3]:2d} {k[4]:4d} {k[5]:4d}        {item[1]:12.3f}\n")
+                    f.write("\n")
+        else:
+            old_format = P.FORMAT
+            old_spins = P.SPINS.copy()
+            P.FORMAT = 'SRR'
+            P.SPINS = []
+            is_ir = old_format in ['IR', 'V3', 'INTERNAL']
+            if is_ir: level_sets = [("A", solve_energy_levels(P.JMAX, sigma=0)), ("E", solve_energy_levels(P.JMAX, sigma=1))]
+            else: P.VT_MAX = 1; level_sets = [("Rigid Rotor", solve_energy_levels(P.JMAX, sigma=0))]
+            P.FORMAT = old_format
+            P.SPINS = old_spins
+            for sym_label, levels in level_sets:
+                if is_ir: f.write(f"\n--- {sym_label} State Predictions ---\n")
+                for J in range(max(1, P.JMIN), P.JMAX + 1):
+                    groups = {'A': [], 'B': [], 'C': []}
+                    for J_lo in [J - 1, J, J + 1]:
+                        if J_lo < 0 or J not in levels or J_lo not in levels: continue
+                        ups = levels[J]
+                        lows = levels[J_lo]
+                        for u in ups:
+                            for l in lows:
+                                u_Ka = int(u.get('Ka', u.get('K', u.get('K1', 0))))
+                                u_Kc = int(u.get('Kc', u.get('Kp', u.get('Kp1', 0))))
+                                l_Ka = int(l.get('Ka', l.get('K', l.get('K2', 0))))
+                                l_Kc = int(l.get('Kc', l.get('Kp', l.get('Kp2', 0))))
+                                dKa = abs(u_Ka - l_Ka)
+                                dKc = abs(u_Kc - l_Kc)
+                                ttype = None
+                                if (dKa % 2 == 0) and (dKc % 2 != 0): ttype = 'A'
+                                elif (dKa % 2 != 0) and (dKc % 2 != 0): ttype = 'B'
+                                elif (dKa % 2 != 0) and (dKc % 2 == 0): ttype = 'C'
+                                if ttype:
+                                    freq = u['E'] - l['E']
+                                    if freq < 1e-6 or freq < P.FMIN or freq > P.FMAX: continue
+                                    u_J = int(u.get('N', u.get('J', 0)))
+                                    l_J = int(l.get('N', l.get('J', 0)))
+                                    groups[ttype].append((freq, f" {u_J:2d}    {u_Ka:1d}   {u_Kc:2d}     {l_J:2d}    {l_Ka:1d}   {l_Kc:2d}       {freq:10.3f}\n"))
+                    for ttype in ['A', 'B', 'C']:
+                        lines = groups[ttype]
+                        lines.sort(key=lambda x: x[0])
+                        if lines:
+                            f.write(f"     {ttype} type transitions for J = {J:2d}\n")
+                            for _, txt in lines: f.write(txt)
+                    f.write("\n")
+
+@functools.lru_cache(maxsize=None)
+def _dce_cached(ju, ku, jl, kl, sigma):
+    return direction_cosine_element(ju, ku, jl, kl, sigma)
+
+def _spinn_exact_intensity(u_hfs, l_hfs, Ju, Jl):
+    u_vec = u_hfs.get('vec_full')
+    l_vec = l_hfs.get('vec_full')
+    u_basis = u_hfs.get('basis_states')
+    l_basis = l_hfs.get('basis_states')
+    if u_vec is None or l_vec is None or not u_basis or not l_basis:
+        return 1.0
+    Fu = float(u_hfs['F'])
+    Fl = float(l_hfs['F'])
+    Ju_a = np.array([b[0] for b in u_basis], float)
+    Iu_a = np.array([b[1] for b in u_basis], float)
+    Ku_a = np.array([b[2] for b in u_basis], float)
+    Jl_a = np.array([b[0] for b in l_basis], float)
+    Il_a = np.array([b[1] for b in l_basis], float)
+    Kl_a = np.array([b[2] for b in l_basis], float)
+    cu = np.array([complex(u_vec[i]) if i < len(u_vec) else 0j for i in range(len(u_basis))])
+    cl = np.array([complex(l_vec[j]) if j < len(l_vec) else 0j for j in range(len(l_basis))])
+    pref = math.sqrt((2.0 * Fu + 1.0) * (2.0 * Fl + 1.0))
+    cache6 = {}
+    def recoupl(ju, iu, jl):
+        key = (ju, iu, jl)
+        if key not in cache6:
+            cache6[key] = ((-1)**int(round(ju + iu + Fl + 1.0))) * wigner6j(ju, Fu, iu, Fl, jl, 1.0)
+        return cache6[key]
+    A = {}
+    for sigma in (0, 1, -1):
+        mask = ((Ku_a[:, None] - sigma) == Kl_a[None, :]) & \
+               (Iu_a[:, None] == Il_a[None, :]) & \
+               (np.abs(Ju_a[:, None] - Jl_a[None, :]) <= 1)
+        ii, jj = np.nonzero(mask)
+        tot = 0j
+        for i, j in zip(ii, jj):
+            ci, cj = cu[i], cl[j]
+            if abs(ci) < 1e-14 or abs(cj) < 1e-14: continue
+            dce = _dce_cached(Ju_a[i], Ku_a[i], Jl_a[j], Kl_a[j], sigma)
+            if abs(dce) < 1e-12: continue
+            tot += ci * cj * dce * recoupl(Ju_a[i], Iu_a[i], Jl_a[j])
+        A[sigma] = pref * tot
+    Aa = A[0]
+    Ab = (A[-1] - A[1]) / math.sqrt(2.0)
+    Ac = (A[-1] + A[1]) / math.sqrt(2.0)
+    S = (P.MUA**2) * abs(Aa)**2 + (P.MUB**2) * abs(Ab)**2 + (P.MUC**2) * abs(Ac)**2
+    return float(S)
+
+def _analytic_srr_fallback(u_hfs, l_hfs, Ju, Jl):
+    if 'F' not in u_hfs or 'F' not in l_hfs: return 1.0
+    u_F = float(u_hfs['F'])
+    l_F = float(l_hfs['F'])
+    u_I = float(u_hfs.get('I', 0.0))
+    w6j = wigner6j(u_F, l_F, 1.0, float(Jl), float(Ju), u_I)
+    return float((2.0 * u_F + 1.0) * (2.0 * l_F + 1.0) * (w6j**2))
+
+def calc_matrix_intensity(u_hfs, l_hfs, Ju, Jl, fmt):
+    num_spins_now = len([s for s in P.SPINS if s > 1e-5])
+    if fmt == 'SRR':
+        if num_spins_now >= 1:
+            S = _spinn_exact_intensity(u_hfs, l_hfs, Ju, Jl)
+            if S < 1e-9:
+                S = _analytic_srr_fallback(u_hfs, l_hfs, Ju, Jl)
+            return S
+        return 1.0
+    S_hfs = 1.0
+    u_prev = float(Ju)
+    l_prev = float(Jl)
+    if fmt == 'SR':
+        elec_S = float(getattr(P, 'S', 0.5))
+        u_j = float(u_hfs.get('J_rad', u_hfs.get('j', u_prev)))
+        l_j = float(u_hfs.get('J_rad', l_hfs.get('j', l_prev)))
+        w6j_S = wigner6j(u_j, l_j, 1.0, l_prev, u_prev, elec_S)
+        S_hfs *= (2.0 * u_j + 1.0) * (2.0 * l_j + 1.0) * (w6j_S**2)
+        u_prev, l_prev = u_j, l_j
+    if num_spins_now > 0:
+        for i in range(1, num_spins_now + 1):
+            u_F, l_F = None, None
+            for key in [f'F{i}', 'F5', 'F']:
+                if key in u_hfs and u_F is None: u_F = float(u_hfs[key])
+                if key in l_hfs and l_F is None: l_F = float(l_hfs[key])
+            if u_F is None or l_F is None: continue
+            I_spin = float(P.SPINS[i - 1])
+            w6j = wigner6j(u_F, l_F, 1.0, l_prev, u_prev, I_spin)
+            S_hfs *= (2.0 * u_F + 1.0) * (2.0 * l_F + 1.0) * (w6j**2)
+            u_prev, l_prev = u_F, l_F
+    return float(S_hfs)
+
+def direction_cosine_element(J_up, K_up, J_low, K_low, sigma):
+    if abs(J_up - J_low) > 1: return 0.0
+    w3j_1 = wigner3j(J_up, 1.0, J_low, 0.0, 0.0, 0.0)
+    if abs(w3j_1) < 1e-12: return 0.0
+    w3j_2 = wigner3j(J_up, 1.0, J_low, -K_up, sigma, K_low)
+    if abs(w3j_2) < 1e-12: return 0.0
+    phase = (-1)**int(round(J_up - K_up))
+    prefactor = math.sqrt((2 * J_up + 1) * (2 * J_low + 1))
+    return phase * prefactor * w3j_1 * w3j_2
+
+def write_freq_file(filename):
+    print("Generating Catalog...")
+    trans = []
+    kT = P.kb_MHz * P.TEMP if hasattr(P, 'kb_MHz') else 2.0836612e4 * P.TEMP
+    j_start = max(1, P.JMIN)
+    num_nuc_spins = len([s for s in P.SPINS if s > 1e-5])
+    if P.FORMAT == 'SR':
+        mans = Run.MANIFOLDS if Run.MANIFOLDS else [(SR_STATE.DI1, SR_STATE.DI2, SR_STATE.DI3)]
+        merged = []
+        for im, trip in enumerate(mans, start=1):
+            SR_STATE.DI1, SR_STATE.DI2, SR_STATE.DI3 = trip
+            SR_STATE.MXBLK = int(16.0 * (trip[0] + 0.5) * (trip[1] + 0.5) * (trip[2] + 0.5))
+            nns = len([s for s in trip if s > 1e-5])
+            states, eigenvectors = generate_all_levels(P.JMAX)
+            tlist = build_transition_catalog(states, eigenvectors, nns,
+                                             P.MUA, P.MUB, P.MUC, P.FMIN, P.FMAX, P.TEMP, -99.0)
+            for t in tlist:
+                merged.append({'f': t['freq'], 'i_abs': t['i_abs'], 'nns': nns,
+                               'u': t['u'], 'l': t['l']})
+        SR_STATE.DI1, SR_STATE.DI2, SR_STATE.DI3 = mans[0]
+        SR_STATE.MXBLK = int(16.0 * (mans[0][0] + 0.5) * (mans[0][1] + 0.5) * (mans[0][2] + 0.5))
+        if merged:
+            mx = max(t['i_abs'] for t in merged)
+            for t in merged:
+                t['i'] = math.log10((t['i_abs'] / mx) + 1e-35)
+            merged = [t for t in merged if t['i'] >= P.LInt]
+            merged.sort(key=lambda x: x['f'])
+        for t in merged:
+            u, l, nns = t['u'], t['l'], t['nns']
+            qu = f"{u['N']:2d} {u['Ka']:2d} {u['Kc']:2d} {u['J']:4.1f}"
+            ql = f"{l['N']:2d} {l['Ka']:2d} {l['Kc']:2d} {l['J']:4.1f}"
+            if nns >= 3:
+                qu += f" {u['F1']:4.1f} {u['F2']:4.1f} {u['F']:4.1f}"
+                ql += f" {l['F1']:4.1f} {l['F2']:4.1f} {l['F']:4.1f}"
+            elif nns == 2:
+                qu += f" {u['F1']:4.1f} {u['F']:4.1f}"
+                ql += f" {l['F1']:4.1f} {l['F']:4.1f}"
+            elif nns == 1:
+                qu += f" {u['F']:4.1f}"
+                ql += f" {l['F']:4.1f}"
+            trans.append({'f': t['f'], 'i': t['i'], 'qs': f" {qu}   {ql}"})
+    else:
+        is_ir = P.FORMAT in ['IR', 'V3', 'INTERNAL']
+        if is_ir: level_sets = [("A_State", solve_energy_levels(P.JMAX, sigma=0)), ("E_State", solve_energy_levels(P.JMAX, sigma=1))]
+        else: P.VT_MAX = 1; level_sets = [("", solve_energy_levels(P.JMAX, sigma=0))]
+        for state_label, levels in level_sets:
+            label_tag = f"  [{state_label}]" if state_label else ""
+            for Ju in range(j_start, P.JMAX + 1):
+                if Ju not in levels: continue
+                for Jl in [Ju - 1, Ju, Ju + 1]:
+                    if Jl < 0 or Jl not in levels: continue
+                    ups = levels[Ju]
+                    lows = levels[Jl]
+                    for u in ups:
+                        for l in lows:
+                            u_Ka = int(u.get('Ka', u.get('K', u.get('K1', 0))))
+                            u_Kc = int(u.get('Kc', u.get('Kp', u.get('Kp1', 0))))
+                            l_Ka = int(l.get('Ka', l.get('K', l.get('K2', 0))))
+                            l_Kc = int(l.get('Kc', l.get('Kp', l.get('Kp2', 0))))
+                            dKa = abs(u_Ka - l_Ka)
+                            dKc = abs(u_Kc - l_Kc)
+                            mu2 = 0.0
+                            if (dKa % 2 == 0) and (dKc % 2 != 0): mu2 = P.MUA**2
+                            elif (dKa % 2 != 0) and (dKc % 2 != 0): mu2 = P.MUB**2
+                            elif (dKa % 2 != 0) and (dKc % 2 == 0): mu2 = P.MUC**2
+                            if mu2 < 1e-10:
+                                if P.MUA == 0.0 and P.MUB == 0.0 and P.MUC == 0.0: mu2 = 1.0
+                                else: continue
+                            has_format_spins = (num_nuc_spins > 0)
+                            if has_format_spins:
+                                u_J = u.get('N', u.get('J', 0))
+                                l_J = l.get('N', l.get('J', 0))
+                                safe_u_hfs = u.get('hfs', [{'E': u['E'], 'F': u_J, 'I': 0.0}])
+                                safe_l_hfs = l.get('hfs', [{'E': l['E'], 'F': l_J, 'I': 0.0}])
+                                for u_hfs in safe_u_hfs:
+                                    for l_hfs in safe_l_hfs:
+                                        freq = u_hfs['E'] - l_hfs['E']
+                                        if freq < P.FMIN or freq > P.FMAX: continue
+                                        try: S = calc_matrix_intensity(u_hfs, l_hfs, Ju, Jl, P.FORMAT)
+                                        except NameError: S = 1.0
+                                        if S < 1e-9: continue
+                                        boltz = math.exp(-l_hfs['E'] / kT) - math.exp(-u_hfs['E'] / kT)
+                                        inten = freq * S * mu2 * boltz
+                                        qu = get_qn_str(u, u_hfs, P.FORMAT)
+                                        ql = get_qn_str(l, l_hfs, P.FORMAT)
+                                        trans.append({'f': freq, 'i_abs': inten, 'qs': f" {qu}   {ql} {label_tag}"})
+                            else:
+                                freq = u['E'] - l['E']
+                                if freq < P.FMIN or freq > P.FMAX: continue
+                                boltz = math.exp(-l['E'] / kT) - math.exp(-u['E'] / kT)
+                                inten = freq * mu2 * boltz
+                                qu = get_qn_str(u, {}, P.FORMAT)
+                                ql = get_qn_str(l, {}, P.FORMAT)
+                                trans.append({'f': freq, 'i_abs': inten, 'qs': f" {qu}   {ql} {label_tag}"})
+        if trans:
+            max_i = max(t['i_abs'] for t in trans)
+            for t in trans: t['i'] = math.log10((t['i_abs'] / max_i) + 1e-35)
+            lint_threshold = getattr(P, 'LINT', getattr(P, 'LInt', -99.0))
+            trans = [t for t in trans if t['i'] >= lint_threshold]
+    trans.sort(key=lambda x: x['f'])
+    with open(filename, 'w') as f:
+        now = datetime.datetime.now()
+        f.write(f"{now.strftime('%H:%M:%S')}         MONTH={now.month}  DAY={now.day}  {now.year}\n")
+        if P.FORMAT == 'SR':
+            if num_nuc_spins >= 3: f.write(f"Frequency      LogInt     N Ka Kc    J   F1   F2    F      N Ka Kc    J   F1   F2    F    (Up - Low)\n")
+            elif num_nuc_spins == 2: f.write(f"Frequency      LogInt     N Ka Kc    J   F1    F            N Ka Kc    J   F1    F       (Up - Low)\n")
+            elif num_nuc_spins == 1: f.write(f"Frequency      LogInt     N Ka Kc    J    F                 N Ka Kc    J    F          (Up - Low)\n")
+            else: f.write(f"Frequency      LogInt     N Ka Kc    J                      N Ka Kc    J                 (Up - Low)\n")
+        elif P.FORMAT == '3SPIN':
+            if num_nuc_spins >= 3: f.write(f"Frequency      LogInt     J Ka Kc   F1   F2    F         J Ka Kc   F1   F2    F       (Up - Low)\n")
+            elif num_nuc_spins == 2: f.write(f"Frequency      LogInt     J Ka Kc   F1    F                J Ka Kc   F1    F          (Up - Low)\n")
+            elif num_nuc_spins == 1: f.write(f"Frequency      LogInt     J Ka Kc    F                     J Ka Kc    F               (Up - Low)\n")
+            else: f.write(f"Frequency      LogInt     J Ka Kc                              J Ka Kc                        (Up - Low)\n")
+        else:
+            if num_nuc_spins >= 2: f.write(f"Frequency      LogInt     J Ka Kc    I    F                J Ka Kc    I    F          (Up - Low)\n")
+            elif num_nuc_spins == 1: f.write(f"Frequency      LogInt     J Ka Kc    F                     J Ka Kc    F               (Up - Low)\n")
+            else: f.write(f"Frequency      LogInt     J Ka Kc                              J Ka Kc                  (Up - Low)\n")
+        f.write("-------------------------------------------------------------------------------------------------------\n")
+        for t in trans: f.write(f"   {t['f']:10.4f}       {t['i']:7.4f}   {t['qs']}\n")
+
+
+def main():
+    in_file = "3top_input.txt"
+    if len(sys.argv) > 1: in_file = sys.argv[1]
+    parse_input(in_file)
+    vary_list = [p for p, v, f in Run.VARY if f == 2]
+    
+    if vary_list and Run.LINES:
+        p_vec, unc, rss, rms_w, rms_raw = run_fit(vary_list)
+        write_pred_file(in_file.replace('.txt','.pred'), vary_list, p_vec, unc, rss, rms_w, rms_raw)
+        if P.PUBL == 2: write_publ_file(in_file.replace('.txt','.publ'), vary_list, p_vec, unc, rms_raw)
+    else:
+        write_pred_file(in_file.replace('.txt','.pred'), [], [], [], 0, 0, 0)
+        if P.PUBL == 2: write_publ_file(in_file.replace('.txt','.publ'), [], [], [], 0.0)
+            
+    write_freq_file(in_file.replace('.txt','.freq'))
+
+if __name__ == "__main__":
+    main()
+    
+#end of file
+"""
+=================================================================================================================================================================
+END OF FILE
+Intensity
+    ^
+    |
+    |            /\              /\
+    |           /  \            /  \
+    |          /    \          /    \
+    |         /      \        /      \
+    |        /        \      /        \
+    |       /          \    /          \
+    |      /            \  /            \
+    |_____/              \/              \_________________> Frequency
+
+                                                                                            ⠀⠀⠀⠀⢠⡶⠚⢷⣤⡀⠀⠀⠀⠀⠀⣲⡶⠛⠻⣆⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+                                                                                            ⠀⠀⠀⢠⡿⠁⠀⠀⠙⣷⣄⠀⢀⣴⡟⠁⠀⠀⢷⢹⡆⠀⠀⠀⠀⠀⠀⠀⠀⠀
+                                                                                            ⠀⠀⠀⣾⠃⠀⠠⠶⠚⠛⠛⠛⠛⠋⠀⠀⣀⡀⢸⠈⣿⠀⠀⠀⠀⠀⠀⠀⠀⠀
+                                                                                            ⠀⠀⢸⣏⡔⠋⠀⠀⠀⠀⠀⠀⠀⠀⠀⠚⠉⠉⣿⠀⢹⠀⠀⠀⠀⠀⠀⠀⠀⠀
+                                                                                            ⠀⠀⢾⠏⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠸⠀⢸⡇⠀⠀⠀⠀⠀⠀⠀⠀
+                                                                                            ⠀⢠⣿⢠⣶⡆⠀⠀⠀⠀⣀⣀⠀⠀⠀⠀⠀⠀⠀⠀⢸⡇⠀⠀⠀⠀⠀⠀⠀⠀
+                                                                                            ⢒⡾⠁⠘⠟⠁⠀⠀⠀⠀⣿⣿⡆⠀⠀⠀⠀⠀⠀⠀⢸⡇⠀⠀⠀⠀⠀⠀⠀⠀
+                                                                                            ⠉⣧⠀⠀⠀⠀⠃⠀⠀⠀⠈⠉⠠⣍⠀⠀⠀⠀⠀⠀⣸⡇⢀⣤⠶⠛⠛⠻⢦⣄
+                                                                                            ⠀⠸⣧⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣰⡟⣴⠟⠁⠀⠀⠀⠀⠀⢻
+                                                                                            ⠀⠀⠀⠛⣷⡦⠀⠀⠀⠀⠀⠀⠀⠀⣀⣀⣤⡴⠞⠋⢠⡟⠀⠀⠀⠀⠀⠀⢀⡾
+                                                                                            ⠀⠀⠀⢰⡿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠉⠳⣤⡀⢸⠃⠀⠀⠀⠀⢠⡶⠟⠁
+                                                                                            ⠀⠀⠀⣸⠇⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠘⢷⣹⡄⠀⠀⠀⠀⣼⠀⠀⠀
+                                                                                            ⠀⠀⠀⣿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⢿⣇⠀⠀⠀⠀⢹⡄⠀⠀
+                                                                                            ⠀⠀⠀⢸⡀⢀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⣿⡇⠀⠀⠀⠈⣧⠀⠀
+                                                                                            ⠀⠀⠀⢸⡇⠘⡇⠀⠀⠀⠀⠀⠀⠀⣀⠀⠀⠀⠀⠀⠀⢸⣿⠀⠀⠀⠀⢹⡇⠀
+                                                                                            ⠀⠀⠀⢸⡇⠀⠙⠀⠀⠀⠀⠀⢠⠞⠁⠀⠀⠀⠀⠀⠀⠀⣿⡇⠀⠀⠀⢸⡇⠀
+                                                                                            ⠀⠀⠀⢸⡇⠀⢸⡆⠀⠀⠀⠀⣟⠀⠀⠀⠀⠀⠀⠀⠀⢀⣿⠀⠀⠀⠀⣸⠇⠀
+                                                                                            ⠀⠀⠀⢸⣿⠀⠀⡇⠀⠀⠀⠀⣿⡀⠀⠀⠀⠀⠀⠀⣠⢇⡿⠀⠀⢀⣴⡟⠁⠀
+                                                                                            ⠀⠀⠀⠘⠿⠶⢶⢧⣦⣦⡴⢾⣥⣽⣤⣤⣤⣤⣤⣤⡿⣯⡤⠴⠶⠛⠋⠀⠀⠀
+
+    
+=================================================================================================================================================================
+"""
