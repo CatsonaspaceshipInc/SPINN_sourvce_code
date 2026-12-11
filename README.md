@@ -1,3 +1,5 @@
+<img width="1201" height="628" alt="image" src="https://github.com/user-attachments/assets/c5a35151-17fc-4fbf-9b4d-003edec0b218" />
+
 # SPINN_sourvce_code
 just a fitting and predicting program
 
