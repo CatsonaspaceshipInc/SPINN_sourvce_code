@@ -4,8 +4,7 @@ Code created by Dr. Michael J. Carrillo
 if used for spectral analysis, please reference the github code and the paper 2-iodoethanol paper.
 
 SPINN — Spectral Processing w/ Intelligent Neural Network
-Unified asymmetric-rotor fitter for closed-shell and radical species.
-Handles 1, 2, or 3 nuclear spins with full hyperfine resolution.
+
 SR mode treats open-shell radicals with exact angular-momentum coupling.
 SRR/3SPIN modes support quartic, sextic, and octic centrifugal distortion
 in both Watson A- and S-reductions, Ir and IIIr representations.
