@@ -2,19 +2,7 @@
 """
 Code created by Dr. Michael J. Carrillo
 if used for spectral analysis, please reference the github code and the paper 2-iodoethanol paper.
-=========================================================================================================
-     .----------------.  .----------------.  .----------------.  .-----------------. .-----------------.
-    | .--------------. || .--------------. || .--------------. || .--------------. || .--------------. |                                               
-    | |    _______   | || |   ______     | || |     _____    | || | ____  _____  | || | ____  _____  | |
-    | |   /  ___  |  | || |  |_   __ \   | || |    |_   _|   | || ||_   \|_   _| | || ||_   \|_   _| | |
-    | |  |  (__ \_|  | || |    | |__) |  | || |      | |     | || |  |   \ | |   | || |  |   \ | |   | |
-    | |   '.___`-.   | || |    |  ___/   | || |      | |     | || |  | |\ \| |   | || |  | |\ \| |   | |
-    | |  |`\____) |  | || |   _| |_      | || |     _| |_    | || | _| |_\   |_  | || | _| |_\   |_  | |
-    | |  |_______.'  | || |  |_____|     | || |    |_____|   | || ||_____|\____| | || ||_____|\____| | |
-    | |              | || |              | || |              | || |              | || |              | |
-    | '--------------' || '--------------' || '--------------' || '--------------' || '--------------' |
-     '----------------'  '----------------'  '----------------'  '----------------'  '----------------'
-=========================================================================================================  
+
 SPINN — Spectral Processing w/ Intelligent Neural Network
 Unified asymmetric-rotor fitter for closed-shell and radical species.
 Handles 1, 2, or 3 nuclear spins with full hyperfine resolution.
@@ -53,6 +41,32 @@ from functools import lru_cache
 from dataclasses import dataclass
 from typing import List, Optional
 import pandas as pd
+
+# ============================================================
+#  SPINN
+# ============================================================
+PROGRAM = "SPINN"
+VERSION = "1.0"
+BUILD = "06.03.2026"
+TAGLINE = "Spectral Processing W/ Intelligent Neural Network"
+STAMP = f"{PROGRAM} {VERSION}"
+    
+LOGO = r"""
+=========================================================================================================
+     .----------------.  .----------------.  .----------------.  .-----------------. .-----------------.
+    | .--------------. || .--------------. || .--------------. || .--------------. || .--------------. |                                               
+    | |    _______   | || |   ______     | || |     _____    | || | ____  _____  | || | ____  _____  | |
+    | |   /  ___  |  | || |  |_   __ \   | || |    |_   _|   | || ||_   \|_   _| | || ||_   \|_   _| | |
+    | |  |  (__ \_|  | || |    | |__) |  | || |      | |     | || |  |   \ | |   | || |  |   \ | |   | |
+    | |   '.___`-.   | || |    |  ___/   | || |      | |     | || |  | |\ \| |   | || |  | |\ \| |   | |
+    | |  |`\____) |  | || |   _| |_      | || |     _| |_    | || | _| |_\   |_  | || | _| |_\   |_  | |
+    | |  |_______.'  | || |  |_____|     | || |    |_____|   | || ||_____|\____| | || ||_____|\____| | |
+    | |              | || |              | || |              | || |              | || |              | |
+    | '--------------' || '--------------' || '--------------' || '--------------' || '--------------' |
+     '----------------'  '----------------'  '----------------'  '----------------'  '----------------'
+=========================================================================================================
+"""  
+
 # ===================================================================
 # 1. Math Library (Racah Algebra)
 # ===================================================================
@@ -848,6 +862,7 @@ class P:
     DUMP = 1.0
     PUBL = 1
     DIAG = 1
+    ENERGY = 1
     eQq_I = 2292.712
     kb_MHz = 20836.619
     LInt = -99.0
@@ -996,9 +1011,9 @@ def parse_input(path: str) -> None:
                 'TAB(H4)': 'TAB4', 'CAA(H4)': 'CAA4', 'TAB(H5)': 'TAB5', 'CAA(H5)': 'CAA5'
             }
             if key in alias_map: key = alias_map[key]
-            if key in ['FORMAT', 'TEMP', 'MUA', 'MUB', 'MUC', 'LINT', 'FMIN', 'FMAX', 'JMIN', 'JMAX', 'ITER', 'REDUCTION', 'REP', 'FTH', 'FDIF', 'OLVL', 'DUMP', 'PUBL', 'DIAG', 'EQQ_I', 'VT_MAX', 'STATISTICS', 'EXCHANGE_AXIS']:
+            if key in ['FORMAT', 'TEMP', 'MUA', 'MUB', 'MUC', 'LINT', 'FMIN', 'FMAX', 'JMIN', 'JMAX', 'ITER', 'REDUCTION', 'REP', 'FTH', 'FDIF', 'OLVL', 'DUMP', 'PUBL', 'DIAG', 'EQQ_I', 'VT_MAX', 'STATISTICS', 'EXCHANGE_AXIS', 'ENERGY']:
                 try:
-                    if key in ['JMIN', 'JMAX', 'ITER', 'OLVL', 'PUBL', 'DIAG', 'VT_MAX', 'STATISTICS']: val = int(float(parts[1]))
+                    if key in ['JMIN', 'JMAX', 'ITER', 'OLVL', 'PUBL', 'DIAG', 'VT_MAX', 'STATISTICS', 'ENERGY']: val = int(float(parts[1]))
                     elif key in ['REDUCTION', 'REP', 'FORMAT', 'EXCHANGE_AXIS']: val = parts[1]
                     else: val = float(parts[1])
                     if key == 'ITER': Run.NCY = val
@@ -2476,6 +2491,9 @@ def write_publ_file(filename, vary_list, p_vals, unc, rms_raw):
         return unc[vary_list.index(name)] if name in vary_list else 0.0
 
     out = []
+    out.append(LOGO)
+    out.append(f"  {STAMP}   |   Build {BUILD}   |   {TAGLINE}")
+    out.append("")
     if P.PUBL == 2:
         out.append(f"{Run.NAME}")
         out.append("Inputed data: Rotational Constants")
@@ -2665,6 +2683,9 @@ def write_pred_file(filename, vary_list, p_vals, unc, rss, rms_w, rms_raw):
     kappa = (2 * P.B - P.A - P.C) / (P.A - P.C) if abs(P.A - P.C) > 1e-9 else 0.0
     num_nuc_spins = len([s for s in P.SPINS if s > 1e-5])
     with open(filename, 'w') as f:
+        f.write(LOGO + "\n")
+        f.write(f"  {STAMP}   |   Build {BUILD}   |   {TAGLINE}\n")
+        f.write("\n")
         f.write(f"{now.strftime('%H:%M:%S')}         MONTH={now.month}  DAY={now.day}  {now.year}\n")
         f.write("Input data:\nRotational Constants\n")
         f.write(f"A = {Run.INIT_A}\nB = {Run.INIT_B}\nC = {Run.INIT_C}\n")
@@ -3051,6 +3072,65 @@ def write_freq_file(filename):
         f.write("-------------------------------------------------------------------------------------------------------\n")
         for t in trans: f.write(f"   {t['f']:10.4f}       {t['i']:7.4f}   {t['qs']}\n")
 
+def write_energy_file(filename):
+    """Writes all rotational energy levels and their energies from the loaded constants."""
+    levels = solve_energy_levels(P.JMAX, sigma=0)
+    with open(filename, 'w') as f:
+        f.write(LOGO + "\n")
+        f.write(f"  {STAMP}   |   Build {BUILD}   |   {TAGLINE}\n")
+        f.write("\n")
+        now = datetime.datetime.now()
+        f.write(f"{now.strftime('%H:%M:%S')}         MONTH={now.month}  DAY={now.day}  {now.year}\n")
+        f.write(f"Molecule : {Run.NAME}\n")
+        f.write(f"--- {P.FORMAT} ENERGY LEVELS ---\n")
+        f.write(f"A = {P.A}   B = {P.B}   C = {P.C}\n")
+        f.write(f"JMAX = {P.JMAX}\n")
+        f.write("-" * 54 + "\n")
+
+        # ---------- SR radical engine (separate solver) ----------
+        if P.FORMAT == 'SR':
+            states, _ = generate_all_levels(P.JMAX)
+            f.write("    N  Ka  Kc    J      F          Energy (MHz)\n")
+            f.write("-" * 54 + "\n")
+            for s in sorted(states, key=lambda x: (x['N'], x['Ka'], x['E'])):
+                if s['N'] > P.JMAX: continue
+                f.write(f"  {s['N']:3d} {s['Ka']:3d} {s['Kc']:3d} "
+                        f"{s['J']:5.1f} {s['F']:6.1f}   {s['E']:16.4f}\n")
+            f.write("-" * 54 + "\n")
+            print(f"Generated {filename}")
+            return
+
+        # ---------- SRR / SYMM / 2B / 3SPIN / IR ----------
+        if is_linear():
+            f.write("    J                  Energy (MHz)\n")
+        elif is_sym():
+            f.write("    J    K             Energy (MHz)\n")
+        else:
+            f.write("    J   Ka   Kc        Energy (MHz)\n")
+        f.write("-" * 54 + "\n")
+
+        seen = set()
+        for J in range(P.JMAX + 1):
+            if J not in levels: continue
+            for st in sorted(levels[J], key=lambda s: s['E']):
+                Ka = int(st.get('Ka', st.get('K', 0)))
+                Kc = int(st.get('Kc', st.get('Kp', 0)))
+                E  = st['E']
+                if is_linear() and Ka != 0: continue
+                if is_linear():   key = (J, round(E, 6))
+                elif is_sym():    key = (J, Ka, round(E, 6))
+                else:             key = (J, Ka, Kc, round(E, 6))
+                if key in seen: continue
+                seen.add(key)
+                if is_linear():
+                    f.write(f"  {J:3d}               {E:16.4f}\n")
+                elif is_sym():
+                    f.write(f"  {J:3d}  {Ka:3d}          {E:16.4f}\n")
+                else:
+                    f.write(f"  {J:3d} {Ka:3d} {Kc:3d}       {E:16.4f}\n")
+        f.write("-" * 54 + "\n")
+    print(f"Generated {filename}")
+    
 
 def main():
     in_file = "3top_input.txt"
@@ -3067,6 +3147,7 @@ def main():
         if P.PUBL == 2: write_publ_file(in_file.replace('.txt','.publ'), [], [], [], 0.0)
             
     write_freq_file(in_file.replace('.txt','.freq'))
+    if P.ENERGY == 2: write_energy_file(in_file.replace('.txt', '.energy'))
 
 if __name__ == "__main__":
     main()
